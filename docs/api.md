@@ -29,8 +29,8 @@ That solve converged — `res.converged` is `True` and `res.require_converged()`
 | call | use it when |
 |---|---|
 | `ns.example(name)` | the path of a shipped model file — `ns.load(ns.example("ch4_kyle_back"))`. `ns.examples()` lists the seven names. They install with the package, so this works from a plain `pip install` |
-| `ns.load(path)` | you have a YAML model file. A relative `horizon.past.model` resolves from that file's directory |
-| `ns.as_model(x)` | a Model from a Model, a dict (either form) or a path: what every function taking a model does with it |
+| `ns.load(path)` | you have a YAML model file (`str` or `pathlib.Path`). A relative `horizon.past.model` resolves from that file's directory |
+| `ns.as_model(x)` | a Model from a Model, a dict (either form) or a path (`str` or `Path`): what every function taking a model does with it |
 | `ns.Model.from_dict(d)` | you have the file structure as a dict — generated models, tests, anything programmatic |
 | `ns.Model.from_dict(d)` with equations | the same dict written as equations: `shocks: [W0]`, `states: {X: "(D1 + D2) dt + sigma dW0"}`, `observes:`, `loss: "(X - b)^2 + r D^2"` (docs/model_file.md). `load()` reads it from a file |
 | `ns.Game(states, agents, T=..., window=..., discount=..., nodes=..., horizon=..., name=..., params=...)` | you wrote the equations in Python (below): a finite game with `T`, a stationary one with `window`, or `horizon=ns.Transition(...)`. Returns a `Model`; `game.solve()` solves it. `ns.Model(...)` itself is not a constructor |
@@ -132,6 +132,7 @@ signatures and return types do not.
 | `res.kernel(name, shock=None)` | the **closed-loop** response to a shock, as a `Kernel` |
 | `res.strategy(control, shock=None)` | the **strategy** on the noise-state, D: the weight the action puts on the agent's estimate of each shock (finite games without delays) |
 | `res.estimate(agent, name, shock=None)` | the agent's estimate of a quantity, as a kernel |
+| `res.belief_error(agent, name)` | finite and transition results: the variance of the agent's estimation error of `name` at each node of `res.times` |
 | `res.response(q, to=shock, at=s, seen_by=agent).over(t)` | follow one shock through time: the response of q (or an agent's estimate of it) |
 | `res.means` / `.mean_times` | the means and the time nodes they sit on. `res.has_means` is a bool |
 | `res.paths` / `.times` | paths over time on a finite horizon, and their nodes |
@@ -237,7 +238,7 @@ The containers share conventions, not identity — all are frozen dataclasses ca
 
 | type | is | carries besides |
 |---|---|---|
-| `ns.Sweep` | what `sweep()` returns: the list of `SweepPoint`s, plus columns | `values`, `costs[agent]`, `converged`, `results`, `table()` |
+| `ns.Sweep` | what `sweep()` returns: the list of `SweepPoint`s, plus columns and helpers | `values`, `costs[agent]`, `entropic_costs[agent]`, `residuals`, `converged`, `results`, `table()`, `save(path)`, `plot(path=None)` |
 | `ns.SweepPoint` | a continuation point | `param`, `value`, `change`, `jump` |
 | `ns.ScenarioResult` | a comparison scenario | `total_cost`, `total_change`, `cost_changes`, `dynamics` |
 | `MarchPoint` | a settle-march step, on a transition result`s `.march` | `T`, `gap`, `monitor`, `unknowns`, `polish` |
@@ -264,11 +265,11 @@ Installed as `noisestate`; every subcommand takes `--help`.
 
 | command | use it when |
 |---|---|
-| `noisestate solve model.yaml` | solve a file; `-o out.json` writes the payload |
+| `noisestate solve model.yaml` | solve a file; `-o out.json` writes the payload, `--continue-from k=v` runs parameter continuation |
 | `noisestate validate model.yaml` | check against the schema and the model's own rules |
 | `noisestate describe model.yaml` | the model as equations, no solve |
-| `noisestate sweep …` / `plot` / `plot-sweep` | a parameter path; plots from a saved payload |
-| `noisestate transition old.yaml new.yaml` | the transition between two regimes |
+| `noisestate sweep …` / `plot` / `plot-sweep` | a parameter path (`-o` optional, supports `--nodes`, `--tol`, `--param`, `--plot`); plots from a saved payload |
+| `noisestate transition old.yaml new.yaml` | the transition between two regimes (supports `--T` or `--settle`, `--param`, `--tol`) |
 | `noisestate schema` | print either JSON Schema |
 
 `solve` and `transition` take `--require-ok`, which makes a failed **guard** a non-zero exit status

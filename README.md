@@ -640,10 +640,12 @@ noisestate plot-sweep sweep.json sweep.png
 noisestate --version
 ```
 
-`solve` takes `--engine`, `--tol`, `--max-evaluations`, `--deadline` and `-v` as well, and the two
-horizon lengths under their own names: `--window L` (the lag-truncation length, stationary and
-transition models) and `--T` (the terminal time, finite and transition models).  Asking for the one a
-model's kind does not have is an error that names the other.
+`solve` takes `--engine`, `--tol`, `--continue-from k=v`, `--max-evaluations`, `--deadline` and `-v`
+as well, and the two horizon lengths under their own names: `--window L` (the lag-truncation length,
+stationary and transition models) and `--T` (the terminal time, finite and transition models).  Asking
+for the one a model's kind does not have is an error that names the other.  `sweep` prints its table
+with or without `-o` and accepts `--nodes`, `--tol`, `--param` and `--plot`; `transition` accepts
+`--param` and `--tol` as well.
 
 The exit status is 0 for a converged solve (a sweep: every point converged), 1 for a solve that ran but
 did not converge (the summary is still printed and `-o` still written), and 2 for a usage error or an

@@ -1,5 +1,79 @@
 # Changelog
 
+## 2.4.0 (2026-12-08)
+
+Faster solvers with lower peak memory (bit-identical results across all reference cases), numerical stability
+fixes across diagnostics, risk-averse solves and Krylov paths, and quality-of-life improvements across the
+Python API, expression layer and CLI.
+
+### What a user will notice
+
+- **Faster solves, lower peak memory, bit-identical results.** Across 13 isolated benchmarks against 2.3.0
+  (4 BLAS threads, every case matching to 0.00e+00), total runtime drops 19.6% (27.17 s -> 21.85 s):
+  Chapter 5 shipped -36% time / -7.4 MB RSS, 12-firm Chapter 5 -30% time, monitored CARA -39% time,
+  stationary CARA Kyle-Back -29% time, stationary CARA signal -20% time, finite CARA Chapter 1 -13% time,
+  high-precision finite wedge -56.9 MB RSS, and finite CARA Kyle-Back -32.1 MB RSS.
+- **`pathlib.Path` works everywhere a model or result path is accepted:** `ns.load`, `ns.as_model`,
+  `ns.solve`, `ns.sweep`, `ns.transition`, `ns.load_result`, and `Past.of`.
+- **CLI additions:** `noisestate sweep` no longer requires `-o` (prints the table without writing JSON) and
+  now accepts `--nodes`, `--tol`, `--param`, and `--plot`; `noisestate transition` accepts `--param` and
+  `--tol`; `noisestate solve` accepts `--continue-from k=v`; CLI errors now print exception notes (such as
+  failing sweep values) and exit cleanly with code 130 on Ctrl-C.
+- **Reader and container helpers:** `res.belief_error(agent, name)` now works on plain finite solves as well
+  as transitions (and reuses the cached solver); `Sweep` gains `.save(path)`, `.plot(path=None)`, `.residuals`,
+  `.entropic_costs`, `Param` support, and typo hints; `ComparisonResult`, `ScenarioResult`, `Stability`,
+  `WindowCheck`, `Refinement`, and `MarchPoint` have concise reprs; verbose `continue_from` prints a header
+  per continuation step.
+- **Expression and schema fixes:** `schema.validate()` accepts string `Settings` fields (`risk_planning`,
+  `best_responses`); `Numerics.merged()` layers non-default `Settings` fields instead of replacing them;
+  `transition(..., settle=..., nodes=...)` accepts direct numerics keywords; `compare(..., stability=True,
+  adjustment=...)` forwards `adjustment` to `stability()`; `Model.describe()` handles settle transitions,
+  inline past dicts, and level signals (and shows `privy to` in HTML); single-row `{level: ...}` observations
+  compile in equation form; `Differential / k`, `State("Z", n, initial=param)`, `Game(numerics=Numerics(...),
+  nodes=...)`, `Transition(settle=...)`, and `Agent(integrals=[[param, X, dW0]])` work in `noisestate.expr`.
+
+### Fixed and changed
+
+- **Performance and memory:**
+  - Replaced fancy-index scatter in shifted age-grid panel contractions (`grid._Pieces._apply`) with a chunked
+    4 MiB block buffer summed via `csr_matvecs` and a shared ones vector.
+  - Cached representative rows and Fourier mode LU factorizations in `closed_loop_symmetric`, factored real
+    modes (`k = 0` and `k = m/2`) in float64, keyed `_delta_images` shifted convolutions by map content so
+    tied agents share them, and restricted `_delta_images` products to nonzero impulse columns.
+  - Eliminated Fortran-order copies in `stationary_risk._graph` via zero-copy transposed `dtrmv` and in-place
+    `dpotrf`, rank-reduced singular quadratic loss forms `Q` via eigendecomposition to skip redundant FFTs,
+    replaced 3D complex broadcast temporaries with in-place loops, and avoided the redundant post-GMRES
+    residual matvec on converged solves.
+  - Cached expanded model definitions on `Model` (`spec.py`) and removed a duplicate `validate()` call in
+    `CompiledBase.__init__`.
+  - Batched time-row Gram and right-hand-side products in `finite_spectral._time_row_system`, eliminated an
+    intermediate copy in `PanelRows.sub`, grouped shared `(primary, operator)` weights in `risk.seed_operator`,
+    pre-filtered active channels in `finite_free.FocSystem.matrix`, passed the symmetric transpose to `dpotrf`
+    in `engine.psd_extremes` for true in-place Cholesky, and reused `res._solver()` in `estimate`,
+    `belief_error`, and `stability`.
+- **Numerical stability and diagnostics:**
+  - `Diagnostics.statuses` now aggregates per-agent rows with precedence `False > None > True` so a passing
+    first agent cannot mask a non-converged `second_order` check on a later agent.
+  - `diagnostics.summary()` prints `<` rather than `>` for failed `second_order` checks.
+  - `refine()` requires `fine.converged` and at least 10% shrinkage (or clearing `second_order_tol`) before
+    marking a negative curvature as shrinking.
+  - Stationary `window cost` no longer auto-passes when all agents have growing cost tails unless kernels are
+    actually flat (`window_tail <= 1e-4`), catching slowly decaying models on undersized windows.
+  - `stability()`'s power-iteration fallback uses the signed Rayleigh quotient when aligned with a real
+    eigenvector so negative real oscillatory modes keep their sign.
+  - `ConsistentTilt` raises `RiskBreakdown` when `1 - theta_t * lam <= 0` at any date instead of inverting
+    across the pole; `Tilt` clips iterates within `1e-6` of breakdown; `stationary_risk` guards against NaN
+    GMRES residuals, avoids `log(1 - y_d)` cancellation near breakdown via `-2 * log(L_{k,ii})`, and falls back
+    to QR when `||x||_1 > 1e3` (`GRAPH_L1_BOUND`) so normal equations stay well conditioned.
+  - `finite_free.FocSystem.solve` rebuilds a fresh preconditioner and retries once on GMRES failure with a
+    cached preconditioner; `freeze_before()` clears `_prec_cache`.
+  - `spectral_compiled._expm_batch` lowers its eigendecomposition cutoff from `cond(V) < 1e8`
+    to `1e4`; added zero-Gram, ARPACK fallback, `LinAlgError -> ValueError`, and non-finite `newton_krylov`
+    guards in `stationary._project`, `engine.psd_extremes`, `monitoring._monitoring`, `_responses_on`, and
+    `accel.py`.
+- **Test suite:** deduplicated repeated solves and grids across 21 test files without dropping any tests or
+  assertions, reducing the fast suite from 221.9 s to 170.2 s (-23.3%, 615 passed) and warnings from 98 to 12.
+
 ## 2.3.0 (2026-09-30)
 
 A check that stationary action solves recovered the strategies they report, the best-response stability calculation
