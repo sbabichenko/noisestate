@@ -14,7 +14,8 @@ from helpers import example_dict
 BP = [0, 0.5, 1.0, 1.5, 2.25, 3.4, 5.0, 6.0]         # unit panels, then a tail no lag of 0.5 is aligned with
 
 
-def _setup():
+@pytest.fixture(scope="module")
+def setup_grid():
     rng = np.random.default_rng(0)
     g = AgeGrid(BP, 7)
     return g, rng.standard_normal(g.N), rng.standard_normal(g.N)
@@ -31,8 +32,8 @@ def _integral(fun, lo, hi, cuts):
     return quad(fun, lo, hi, points=cuts or None, limit=500, epsabs=1e-13, epsrel=1e-13)[0]
 
 
-def test_alignment():
-    g, _, _ = _setup()
+def test_alignment(setup_grid):
+    g, _, _ = setup_grid
     assert not g.aligned(0.5) and not g.aligned(-0.5) and g.aligned(0.0)
     u = AgeGrid([0, 0.5, 1.0, 1.5, 2.0], 5)
     assert u.aligned(0.5) and u.aligned(-0.5) and u.aligned(1.0)
@@ -41,8 +42,8 @@ def test_alignment():
 
 
 @pytest.mark.parametrize("c1,c2", [(0.5, 0.0), (0.5, 0.5), (-0.5, 0.5), (1.0, -0.5), ((0.0, 0.0, 5.5), 0.5)])
-def test_mass(c1, c2):
-    g, x, y = _setup()
+def test_mass(setup_grid, c1, c2):
+    g, x, y = setup_grid
     fx, fy = _read(g, x, c1), _read(g, y, c2)
     s1, s2 = g.shift_class(c1)[0], g.shift_class(c2)[0]
     ref = _integral(lambda a: fx(a) * fy(a), 0, g.L, [b + s1 for b in BP] + [b + s2 for b in BP])
@@ -50,8 +51,8 @@ def test_mass(c1, c2):
 
 
 @pytest.mark.parametrize("s", [0.5, 1.0, -0.5])
-def test_convolutions(s):
-    g, x, y = _setup()
+def test_convolutions(setup_grid, s):
+    g, x, y = setup_grid
     fx, fy = _read(g, x, 0.0), _read(g, y, s)
     C = g.conv_ops_shifted(y[:, None], s)[0]                  # on x, for the kernel y of class s
     Cl = g.conv_ops_left_shifted(x[:, None], s)[0]            # on y, for the kernel x
@@ -62,8 +63,8 @@ def test_convolutions(s):
 
 
 @pytest.mark.parametrize("rho,cw,cz", [(0.3, 0.5, 0.0), (0.0, 0.0, 0.5), (0.2, -0.5, 1.0), (0.1, 0.5, (0.0, 0.0, 5.5))])
-def test_correlations(rho, cw, cz):
-    g, x, y = _setup()
+def test_correlations(setup_grid, rho, cw, cz):
+    g, x, y = setup_grid
     fx, fy = _read(g, x, cw), _read(g, y, cz)
     sw, sz = g.shift_class(cw)[0], g.shift_class(cz)[0]
     C = g.corr_ops_shifted(x[:, None], rho, cw, cz)[0]

@@ -53,7 +53,7 @@ def test_consistent_planning_matches_the_brute_force(cons_ref, theta):
     assert abs(res.risk["player1"]["entropic"] - lim["entropic"][0]) < 3e-6
     assert abs(res.costs["player1"] - lim["expected"][0]) < 1e-6
     assert np.abs(res.evaluate("D1", "w0", t, np.full(3, 0.2)) - lim["D1"]).max() < 2e-5
-    pre = ns.solve(ch1(theta), diagnostics=False)
+    pre = ns.solve(ch1(theta, nodes=8), diagnostics=False)
     assert np.abs(pre.evaluate("D1", "w0", t, np.full(3, 0.2)) - lim["D1"]).max() > 0.03
 
 

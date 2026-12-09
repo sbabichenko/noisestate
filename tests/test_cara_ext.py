@@ -38,6 +38,15 @@ def ch1(theta=0.0, nodes=12, means=False, xdw=0.0):
     return ns.Model.from_dict(d)
 
 
+_CACHE = {}
+
+
+def _solve_cached(key, make):
+    if key not in _CACHE:
+        _CACHE[key] = ns.solve(make(), diagnostics=False)
+    return _CACHE[key]
+
+
 # ------------------------------------------------------------------------------------------------ means
 @pytest.fixture(scope="module")
 def means_ref():
@@ -52,7 +61,7 @@ def test_means_match_the_reference(means_ref, theta):
     300): the entropic and expected costs, the mean paths of D1 and X, and D1's kernel.  Without the linear part's tilt the
     mean paths would be off by 0.04 (theta 0.5) to 0.09 (theta 1) at t = 0.1."""
     lim = means_ref["limit"][f"{theta:g}"]
-    res = ns.solve(ch1(theta, means=True), diagnostics=False)
+    res = _solve_cached(("ch1", theta, True, 0.0), lambda: ch1(theta, means=True))
     assert res.converged
     t = np.array(means_ref["levels"][f"{theta:g}"][0]["times"])
     assert abs(res.entropic_costs["player1"] - lim["entropic"]) < 3e-7
@@ -66,8 +75,8 @@ def test_means_match_the_reference(means_ref, theta):
 
 def test_means_leave_the_kernels_alone():
     """The kernels' condition does not see the linear part (k is deterministic): the maps with means are the maps without."""
-    a = ns.solve(ch1(1.0, means=True), diagnostics=False)
-    b = ns.solve(ch1(1.0), diagnostics=False)
+    a = _solve_cached(("ch1", 1.0, True, 0.0), lambda: ch1(1.0, means=True))
+    b = _solve_cached(("ch1", 1.0, False, 0.0), lambda: ch1(1.0))
     for n in a.maps:
         assert np.array_equal(a.maps[n], b.maps[n])
     assert a.risk["player1"]["linear_part"] > 0
@@ -77,7 +86,7 @@ def test_means_leave_the_kernels_alone():
 def test_integrals_at_zero_risk_aversion_change_nothing():
     """A stochastic integral has mean zero: a risk-neutral solve ignores it, to the bit."""
     a = ns.solve(ch1(0.0, xdw=1.0), diagnostics=False)
-    b = ns.solve(ch1(0.0), diagnostics=False)
+    b = _solve_cached(("ch1", 0.0, False, 0.0), lambda: ch1(0.0))
     assert a.costs == b.costs
     for n in a.maps:
         assert np.array_equal(a.maps[n], b.maps[n])
@@ -101,7 +110,7 @@ def test_integrals_match_the_reference(xdw_ref, theta):
     assert abs(res.entropic_costs["player1"] - lim["entropic"][0]) < 1e-6
     assert abs(res.costs["player1"] - lim["expected"][0]) < 1e-6
     assert np.abs(res.evaluate("D1", "w0", t, np.full(3, 0.2)) - lim["D1"]).max() < 5e-5
-    plain = ns.solve(ch1(theta), diagnostics=False)
+    plain = _solve_cached(("ch1", theta, False, 0.0), lambda: ch1(theta))
     assert abs(plain.entropic_costs["player1"] - lim["entropic"][0]) > 1e-3
 
 
@@ -161,7 +170,7 @@ def stat_ref():
 
 def test_stationary_zero_risk_aversion_is_the_risk_neutral_solve():
     """An explicit risk_aversion 0 on the stationary engine takes the risk-neutral path, to the bit."""
-    a = ns.solve(lq(0.0), diagnostics=False)
+    a = _solve_cached(("lq", 0.0, "noise", 16), lambda: lq(0.0))
     d = lq(0.0).to_dict()
     d["agents"]["p1"]["risk_aversion"] = 0.0
     b = ns.solve(ns.Model.from_dict(d), diagnostics=False)
@@ -177,7 +186,7 @@ def test_stationary_consistent_planning_matches_the_reference(stat_ref, obs, nod
     risk-averse effect itself.  16 nodes on the signal model leave 2e-3 at age 2 (at theta 0 too): 24 nodes."""
     ref = stat_ref[obs]["limit"]
     ages = np.array(stat_ref[obs]["ages"])
-    base = ns.solve(lq(0.0, obs, nodes), diagnostics=False)
+    base = _solve_cached(("lq", 0.0, obs, nodes), lambda: lq(0.0, obs, nodes))
     k0 = np.asarray(base.kernel("D1", "w0").at(ages)).ravel()
     assert np.abs(k0 - np.array(ref["0"]["D_w0"])).max() < 1e-4
     for th in thetas:
@@ -216,7 +225,7 @@ def test_stationary_kyle_operators():
     C_0 under the spike, both to h^2."""
     from noisestate.stationary import StationarySolver
     from noisestate.stationary_risk import StationaryTilt
-    r = ns.solve(kyle_stationary(0.0), diagnostics=False)
+    r = _solve_cached(("kyle_stat", 0.0), lambda: kyle_stationary(0.0))
     m = kyle_stationary(1.0)
     sol = StationarySolver(m)
     a = [x for x in m.agents if x.name == "trader1"][0]
@@ -264,9 +273,9 @@ def test_the_graph_projector_is_the_qr_projector(which):
     lattices: the same projector to rounding, idempotent, and it annihilates the basis's columns."""
     from noisestate.stationary import StationarySolver
     from noisestate.stationary_risk import StationaryTilt
-    m0, m1, agent = ((kyle_stationary(0.0), kyle_stationary(1.0), "trader1") if which == "kyle"
-                     else (lq(0.0, "signal", 16), lq(0.5, "signal", 16), "p1"))
-    r = ns.solve(m0, diagnostics=False)
+    m0, m1, agent, ck = ((kyle_stationary(0.0), kyle_stationary(1.0), "trader1", ("kyle_stat", 0.0)) if which == "kyle"
+                         else (lq(0.0, "signal", 16), lq(0.5, "signal", 16), "p1", ("lq", 0.0, "signal", 16)))
+    r = _solve_cached(ck, lambda: m0)
     sol = StationarySolver(m1)
     a = [x for x in m1.agents if x.name == agent][0]
     tl = StationaryTilt(sol, a, r.maps, 1.0)
@@ -291,8 +300,8 @@ def test_discounted_wealth_integral_matches_the_kyle_reference():
     fundamental-valued flow plus the integral -sigma_V int e^{-rho t} Q dW_V (which no terminal form can write with a
     discount), against extras/kyle_reference.py's cost "dw" (Richardson over n = 40 .. 120,
     tests/refs/leqg_kyle_dw_rho.json).  The engine converges like N^-2 here (the random walk's start: the risk-neutral
-    solve too), so its 20- and 24-node values are extrapolated in 1/N^2: the risk-averse effect J(theta) - J(0) agrees to
-    1e-5, the costs to 1e-5."""
+    solve too), so its 12- and 16-node values are extrapolated in 1/N^2: the risk-averse effect J(theta) - J(0) agrees to
+    1e-5, the costs to 1e-5 (measured < 1e-8)."""
     with open(os.path.join(REFS, "leqg_kyle_dw_rho.json")) as f:
         lim = json.load(f)["limit"]
 
@@ -309,8 +318,8 @@ def test_discounted_wealth_integral_matches_the_kyle_reference():
         return ns.Model.from_dict(d)
     J = {}
     for th in (0.0, 1.0, 2.0):
-        v = [ns.solve(kyle(th, n), diagnostics=False).entropic_costs["trader1"] for n in (20, 24)]
-        J[th] = v[1] + (v[1] - v[0]) * 20 ** 2 / (24 ** 2 - 20 ** 2)
+        v = [ns.solve(kyle(th, n), diagnostics=False).entropic_costs["trader1"] for n in (12, 16)]
+        J[th] = v[1] + (v[1] - v[0]) * 12 ** 2 / (16 ** 2 - 12 ** 2)
         assert abs(J[th] - lim[f"{th:g}"]["entropic"]) < 1e-5, (th, J[th], lim[f"{th:g}"]["entropic"])
     for th in (1.0, 2.0):
         assert abs((J[th] - J[0.0]) - (lim[f"{th:g}"]["entropic"] - lim["0"]["entropic"])) < 1e-5

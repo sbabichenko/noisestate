@@ -250,8 +250,8 @@ def test_the_means_continuation_is_whole_so_the_means_do_not_wait_for_the_passiv
         assert abs(r6.cost_parts[a]["mean"] - r9.cost_parts[a]["mean"]) < 1e-5 * abs(r9.cost_parts[a]["mean"])
         assert abs(r3.cost_parts[a]["mean"] - r9.cost_parts[a]["mean"]) < 1e-2 * abs(r9.cost_parts[a]["mean"])
     # player 2's passive world (player 1 reacting at once) has decayed by L = 9: the grid's integral is the transform
-    S = engines.solver(tug_of_war(9.0, 28)); res = S.solve(diagnostics=False); c = S.c; a2 = S.model.agents[1]
-    R = S._impulse_responses(a2, res.maps, S._spikes(c, res.maps, a2)[1]); H = S._passive_dc(a2, res.maps, R, c.loss[a2.name][0])
+    S = engines.solver(tug_of_war(9.0, 28)); c = S.c; a2 = S.model.agents[1]
+    R = S._impulse_responses(a2, r9.maps, S._spikes(c, r9.maps, a2)[1]); H = S._passive_dc(a2, r9.maps, R, c.loss[a2.name][0])
     dc = c.grid.discounted_mass(0.0)
     assert abs(H[c.index["X"], 0] - dc @ R[c.block("X"), 0]) < 3e-4 * abs(R[c.block("X"), 0]).max() and R[c.block("X"), 0][-1] < 2e-4   # the tail beyond L and abs(H[c.index["D1"], 0] + 1.0) < 1e-12
 

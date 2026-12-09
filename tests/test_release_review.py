@@ -50,11 +50,16 @@ def test_refine_and_stability_rebuild_the_same_solver():
     assert r.solver_class is StationarySolver and r.refinement.fine.settings.anderson_m == 5   # the same solver, finer
 
 
-def test_model_is_single_sourced():
+@pytest.fixture(scope="module")
+def ch3_base():
+    return ns.solve(os.path.join(EX, "ch3_two_player.yaml"))
+
+
+def test_model_is_single_sourced(ch3_base):
     m = ns.load(os.path.join(EX, "ch3_two_player.yaml"))
     with pytest.raises(TypeError):                                            # coefficients are numbers once built
         m.params["p1"] = 4.0
-    m4 = m.with_params(p1=4.0); base = ns.solve(m); r4 = ns.solve(m4)
+    m4 = m.with_params(p1=4.0); base = ch3_base; r4 = ns.solve(m4)
     assert m4.params["p1"] == 4.0 and abs(r4.costs["player1"] - base.costs["player1"]) > 1e-4
     fresh = ns.load(os.path.join(EX, "ch3_two_player.yaml")).to_dict(); fresh["params"]["p1"] = 4.0
     assert abs(r4.costs["player1"] - ns.solve(fresh).costs["player1"]) < 1e-12   # the same model as from a file
@@ -67,12 +72,12 @@ def test_model_is_single_sourced():
         m.with_params(zzz=1.0)
 
 
-def test_numeric_export_is_loadable_and_equivalent():
+def test_numeric_export_is_loadable_and_equivalent(ch3_base):
     for f in ("ch3_two_player.yaml", "ch5_cycle_market.yaml"):
         m = ns.load(os.path.join(EX, f)); m2 = ns.Model.from_dict(m.to_dict(numeric=True))
         assert m2.all_lags() == m.all_lags() and m2.control_names == m.control_names and not m2.params
     m = ns.load(os.path.join(EX, "ch3_two_player.yaml"))
-    a, b = ns.solve(m), ns.solve(ns.Model.from_dict(m.to_dict(numeric=True)))
+    a, b = ch3_base, ns.solve(ns.Model.from_dict(m.to_dict(numeric=True)))
     assert abs(a.costs["player1"] - b.costs["player1"]) < 1e-12
     # a Model built directly from the dataclasses (no source) refines and sweeps
     direct = ns.Model._of_fields(name="d", shocks=m.shocks, states=m.states, agents=m.agents, horizon=m.horizon, params=dict(m.params))
@@ -91,7 +96,7 @@ def test_window_tail_ignores_random_walk_states_and_flags_the_undiscounted_kyle_
     assert r.window_tail_extrapolation()["assessment"] == "decaying"
 
 
-def test_second_order_flags_non_convex_losses():
+def test_second_order_flags_non_convex_losses(ch3_base):
     d = _ch3(); d["agents"]["player1"]["loss"] = [[0.5, "X", "X"], ["-r1", "D1", "D1"]]
     with pytest.warns(UserWarning, match="unbounded below in D1"):              # validation flags the negative own term
         r = ns.solve(d)
@@ -99,8 +104,8 @@ def test_second_order_flags_non_convex_losses():
     d = _ch3(); d["agents"]["player1"]["loss"] = [[0.5, "X", "X"], ["r1", "D1", "X"]]
     with pytest.warns(UserWarning, match="coefficient of D1 squared is 0"):    # and the missing one (a system at rcond 1e-23)
         assert not ns.solve(d).second_order["player1"]["ok"]
-    assert all(v["ok"] for v in ns.solve(_ch3()).second_order.values())
-    assert json.loads(json.dumps(ns.solve(_ch3()).to_dict()))["second_order"]["player1"]["ok"]
+    assert all(v["ok"] for v in ch3_base.second_order.values())
+    assert json.loads(json.dumps(ch3_base.to_dict()))["second_order"]["player1"]["ok"]
 
 
 def test_sharp_optimality_the_projected_foc_vanishes_only_at_the_equilibrium():

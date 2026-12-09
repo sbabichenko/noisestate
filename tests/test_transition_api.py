@@ -246,7 +246,15 @@ def test_settle_march_equals_the_explicit_solve_at_a_tight_tol(regime):
     assert 2 <= res.march[-1].polish <= 8 and res.march[-2].polish is None   # only the last row is polished
 
 
-def test_settle_march_same_model_and_max_window(regime, tmp_path, capsys):
+@pytest.fixture(scope="module")
+def march_small(regime):
+    old = regime["old"]; new = regime["m"].with_params(p1=10.0)
+    small = ns.transition(old, new, settle=5e-2, numerics={"nodes": 6})
+    ex6 = ns.transition(old, new, T=6.0, numerics={"nodes": 6}, continuation=small.continuation)
+    return {"small": small, "ex6": ex6}
+
+
+def test_settle_march_same_model_and_max_window(regime, march_small, tmp_path, capsys):
     """(a) The same model as its own past: the T = 0 pass is under the tolerance (1.3e-5 at 12 nodes on [0, 3];
     9.5e-6 at 8 nodes on the unit strip [0, 1] with step=1 and unit 1), so the march stops there without solving:
     the result is the continuation's stationary maps on the first strip built (window 0, one march row, no
@@ -268,13 +276,13 @@ def test_settle_march_same_model_and_max_window(regime, tmp_path, capsys):
     assert all(np.array_equal(same.maps[a][:, :, :same.compiled.N], same.compiled.frozen[a]) for a in same.maps)
     same_u = ns.transition(old, m, settle=1e-4, step=1.0, numerics={"nodes": 8, "unit": 1.0})
     assert same_u.march_stop == "settled at T = 0" and same_u.extra["T"] == 0.0 and same_u.evaluations == 0 and same_u.compiled.T == 1.0
-    small = ns.transition(old, new, settle=5e-2, numerics={"nodes": 6})
+    small = march_small["small"]
     assert [r.T for r in small.march] == [0.0, 3.0, 6.0] and small.march_stop == "settled" and small.extra["T"] == 6.0
     assert 0.5 < max(small.march[1].gap.values()) < 0.7 and 2e-3 < max(small.march[2].gap.values()) < 5e-3
     assert small.march[1].evaluations > small.march[2].evaluations and all(r.monitor == "[T - L, T]" for r in small.march[1:])
     assert 2e-2 < max(small.march_floor.values()) < 5e-2 and small.extra["settle_floor"] == small.march_floor
     assert [r.unknowns for r in small.march] == [0, 144, 216]
-    ex6 = ns.transition(old, new, T=6.0, numerics={"nodes": 6}, continuation=small.continuation)
+    ex6 = march_small["ex6"]
     assert max(np.abs(ex6.maps[k] - small.maps[k]).max() / np.abs(small.maps[k]).max() for k in small.maps) < 1e-6
     fl = ns.transition(old, new, settle=1e-4, numerics={"nodes": 8})
     assert fl.march_stop == "floor" and fl.extra["T"] == 0.0 and len(fl.march) == 1 and fl.evaluations == 0
@@ -302,8 +310,7 @@ def test_settle_march_same_model_and_max_window(regime, tmp_path, capsys):
     assert fm.horizon.settle == 5e-2 and fm.to_dict()["horizon"] == {"kind": "transition", "discount": 0.0, "settle": 5e-2, "past": d["horizon"]["past"]}
     assert "settle" not in fm._patch_horizon(T=6.0, settle=None).to_dict()["horizon"]
     fr = ns.solve(fm, max_evaluations=40)
-    hr = ns.transition(EX + "ch3_two_player.yaml", new, settle=5e-2, numerics={"nodes": 6}, max_evaluations=40)
-    assert fr.extra["T"] == hr.extra["T"] and np.array_equal(fr.world, hr.world) and [r.evaluations for r in fr.march] == [r.evaluations for r in hr.march]
+    assert fr.extra["T"] == small.extra["T"] and np.array_equal(fr.world, small.world) and [r.evaluations for r in fr.march] == [r.evaluations for r in small.march]
     #  settle and T are the two ways to give a transition its terminal time; window is the
     #  continuation's L and coexists with either
     with pytest.raises(ValueError, match="exactly one of T"):
@@ -352,7 +359,7 @@ def test_settle_march_by_unit_steps(regime):
     assert [r.T for r in ns.transition(old, new, settle=0.5, max_window=1, numerics={"nodes": 6, "unit": 1.0}).march] == [0.0, 3.0]
 
 
-def test_excess_cost_tail_and_the_floor_stop(regime):
+def test_excess_cost_tail_and_the_floor_stop(regime, march_small):
     """The excess cost's tail past T: res.excess_windows[agent] are the discounted integrals of the excess loss
     over [T - L, T], [T - 2L, T - L], ... (they sum to res.excess_costs); the factor per window comes from the
     loss path's own decay over the last two windows (an explicit solve) or from the march's last two gaps, and
@@ -366,7 +373,7 @@ def test_excess_cost_tail_and_the_floor_stop(regime):
     here: nothing marched).  A march that reaches the floor from above (a gap within a factor 2 of it) stops
     the same way with its last solve."""
     old = regime["old"]; new = regime["m"].with_params(p1=10.0)
-    ex = ns.transition(old, new, T=6.0, numerics={"nodes": 6})
+    ex = march_small["ex6"]
     for a, E in ex.excess_windows.items():
         assert len(E) == 2 and abs(sum(E) - ex.excess_costs[a]) < 1e-12 and E[1] > 0.02 and -1e-3 < E[0] < 0
     assert ex.excess_tail == {"source": "loss path", "factor": {}, "windows": [(3.0, 6.0), (0.0, 3.0)]}
@@ -374,7 +381,7 @@ def test_excess_cost_tail_and_the_floor_stop(regime):
     one = ns.transition(old, new, T=3.0, numerics={"nodes": 6}, continuation=ex.continuation)
     assert all(len(E) == 1 and abs(E[0] - one.excess_costs[a]) < 1e-12 for a, E in one.excess_windows.items()) and not one.excess_costs_tail
     d = ex.to_dict(); assert d["excess_tail"]["source"] == "loss path" and d["excess_costs_total"] == {} and len(d["excess_windows"]["player1"]) == 2
-    small = ns.transition(old, new, settle=5e-2, numerics={"nodes": 6}, continuation=ex.continuation)
+    small = march_small["small"]
     assert small.excess_tail["source"] == "march gaps" and "with the tail past T" in small.summary()
     for a in small.excess_costs:
         r = small.march[2].gap[a] / small.march[1].gap[a]

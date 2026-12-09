@@ -64,8 +64,28 @@ def test_the_relation_is_checked():
     assert ns.Model.from_dict(three).privy("firm0") == ["firm0", "firm1", "firm2"]
 
 
-def test_no_monitors_is_the_all_naive_corner_the_engines_solve():
-    assert ns.solve(ch3({})).costs == ns.solve(example("ch3_two_player")).costs
+@pytest.fixture(scope="module")
+def _ch3_naive():
+    return ns.solve(ch3({}))
+
+
+@pytest.fixture(scope="module")
+def _kb_w8_n24():
+    return ns.solve(ns.load(ns.example("ch4_kyle_back")).with_stationary(8.0).with_numerics(nodes=24))
+
+
+@pytest.fixture(scope="module")
+def _finite_comp():
+    comp = ns.Model.from_dict({"name": "competitive", "params": {"eps": 0.5}, "shocks": ["wV", "wZ", "wY"],
+        "states": {"V": "dwV", "Q": "-D dt - dwZ"},
+        "agents": {"mm": {"controls": "P", "observes": {"flow": "D dt + dwZ"}, "loss": "P^2 - 2 P V", "myopic": True},
+                   "trader": {"controls": "D", "observes": {"y": "(V - P) dt + dwY", "flow": "dwZ"}, "loss": "-V D + P D + eps D^2"}},
+        "horizon": {"T": 1.0}, "numerics": {"nodes": 10}})
+    return ns.solve(comp)
+
+
+def test_no_monitors_is_the_all_naive_corner_the_engines_solve(_ch3_naive):
+    assert _ch3_naive.costs == ns.solve(example("ch3_two_player")).costs
 
 
 def test_all_privy_tracking_responds_with_the_feedback_nash_gain():
@@ -128,14 +148,14 @@ def test_instant_reactions_must_not_cycle():
 
 
 @pytest.mark.parametrize("transparent", [True, False])
-def test_with_no_inventory_cost_the_strategic_market_maker_is_competitive(transparent):
+def test_with_no_inventory_cost_the_strategic_market_maker_is_competitive(_kb_w8_n24, transparent):
     """gamma = 0: the market maker's first-order condition returns the competitive quote E[V | flow] (Chapter 6), so
     the market is Chapter 4's (examples/ch4_kyle_back.yaml at the same eps and rho): the trader's cost -0.82082 and the
     price's kernel on the noise trades to 1e-6.  Counting the trader's reaction to the quote twice -- in its map, where
     the flow already carries the quote, and again as the instant loading -- gave 0.58 for the price's first response."""
     # Compare on a resolved grid. At 16 nodes the action-to-map projection error is
     # larger than this equivalence test's tolerance; strategy recovery exposes it.
-    kb = ns.solve(ns.load(ns.example("ch4_kyle_back")).with_stationary(8.0).with_numerics(nodes=24))
+    kb = _kb_w8_n24
     res = ns.solve(market(0.0, transparent).with_numerics(nodes=24)).require_converged()
     assert res.costs["trader"] == pytest.approx(kb.costs["trader1"], abs=1e-6)
     a = np.array([0.0, 1.0, 3.0])
@@ -189,24 +209,19 @@ def finite_market(gamma, transparent, nodes=10):
 
 
 @pytest.mark.parametrize("transparent", [True, False])
-def test_on_a_finite_horizon_the_strategic_market_maker_without_inventory_cost_is_competitive(transparent):
+def test_on_a_finite_horizon_the_strategic_market_maker_without_inventory_cost_is_competitive(_finite_comp, transparent):
     """gamma = 0 on [0, 1]: the same market with the competitive (myopic, P = E[V | flow]) market maker; the trader's
     cost to 1e-9 (measured 1.3e-11) and the price's kernel on the noise trades to 1e-7 (measured 3.1e-8)."""
-    comp = ns.Model.from_dict({"name": "competitive", "params": {"eps": 0.5}, "shocks": ["wV", "wZ", "wY"],
-        "states": {"V": "dwV", "Q": "-D dt - dwZ"},
-        "agents": {"mm": {"controls": "P", "observes": {"flow": "D dt + dwZ"}, "loss": "P^2 - 2 P V", "myopic": True},
-                   "trader": {"controls": "D", "observes": {"y": "(V - P) dt + dwY", "flow": "dwZ"}, "loss": "-V D + P D + eps D^2"}},
-        "horizon": {"T": 1.0}, "numerics": {"nodes": 10}})
-    rc, r = ns.solve(comp), ns.solve(finite_market(0.0, transparent))
+    rc, r = _finite_comp, ns.solve(finite_market(0.0, transparent))
     assert r.converged and abs(r.costs["trader"] - rc.costs["trader"]) < 1e-9
     t = np.array([0.3, 0.6, 0.9]); s = np.array([0.1, 0.2, 0.5])
     assert np.abs(r.evaluate("P", "wZ", t, s) - rc.evaluate("P", "wZ", t, s)).max() < 1e-7
 
 
-def test_monitoring_with_a_past_is_refused_on_the_finite_engine():
+def test_monitoring_with_a_past_is_refused_on_the_finite_engine(_ch3_naive):
     d = ch3({"player1": ["player2"]}).to_dict()
     with pytest.raises(NotImplementedError, match="without a past"):
-        ns.solve(ns.Model.from_dict(d).with_finite(2.0), past=ns.solve(ch3({})), continuation="stationary")
+        ns.solve(ns.Model.from_dict(d).with_finite(2.0), past=_ch3_naive, continuation="stationary")
 
 
 @pytest.mark.parametrize("transparent", [True, False])

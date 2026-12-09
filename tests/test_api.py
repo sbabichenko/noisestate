@@ -189,8 +189,18 @@ def test_one_result_reads_the_same_on_every_engine(numerics):
     assert p["assessment"]["accepted"] is verdict.accepted and p["assessment"]["policy"] == "publication"
 
 
-def test_the_stationary_result_and_a_transition_read_the_same_way():
-    s = ns.solve(os.path.join(EX, "ch3_two_player.yaml"), {"nodes": 8})
+@pytest.fixture(scope="module")
+def _ch3_n8():
+    return ns.solve(os.path.join(EX, "ch3_two_player.yaml"), {"nodes": 8})
+
+
+@pytest.fixture(scope="module")
+def _ch3_n6():
+    return ns.solve(example("ch3_two_player"), Numerics(nodes=6))
+
+
+def test_the_stationary_result_and_a_transition_read_the_same_way(_ch3_n8):
+    s = _ch3_n8
     assert list(s.axes) == ["age", "maps"] and s.times is None and s.paths == {} and "window_tail" in s.extra
     assert s.kernel("X").shape == (len(s.axes["age"]), 3) and s.diagnostics.assess().accepted is False and any("WINDOW" in f for f in s.diagnostics.flags)
     t = ns.solve(os.path.join(EX, "ch3_precision_change.yaml"), {"nodes": 5, "continuation_nodes": 8}, max_evaluations=3)
@@ -200,7 +210,7 @@ def test_the_stationary_result_and_a_transition_read_the_same_way():
     assert t.to_dict()["kind"] == "transition" and t.to_dict()["engine"] == "spectral"
 
 
-def test_schema_accepts_the_shipped_files_and_names_the_path_of_an_error():
+def test_schema_accepts_the_shipped_files_and_names_the_path_of_an_error(_ch3_n8):
     import glob, json
     from noisestate.cli import main
     for f in sorted(glob.glob(os.path.join(EX, "*.yaml"))):
@@ -212,7 +222,7 @@ def test_schema_accepts_the_shipped_files_and_names_the_path_of_an_error():
     bad = ns.load(os.path.join(EX, "ch3_two_player.yaml")).to_dict(); bad["numerics"]["nodes"] = 1; bad["agents"]["player1"]["extra"] = 1
     errs = ns.schema.validate(bad, "model")
     assert any(e.startswith("numerics.nodes:") for e in errs) and any(e.startswith("agents.player1.extra:") for e in errs)
-    r = ns.solve(os.path.join(EX, "ch3_two_player.yaml"), {"nodes": 8})
+    r = _ch3_n8
     assert ns.schema.validate(json.loads(json.dumps(r.to_dict())), "payload") == []
     p = r.to_dict(); del p["costs"]; p["engine"] = "abacus"
     errs = ns.schema.validate(json.loads(json.dumps(p)), "payload")
@@ -280,8 +290,8 @@ def test_cli_validate_transition_schema_and_plot(tmp_path, capsys):
                for line in kernel_axes[0].lines if line.get_label().startswith("t="))
 
 
-def test_the_zero_start_is_explicit_with_a_continuation():
-    old = ns.solve(os.path.join(EX, "ch3_two_player.yaml"), {"nodes": 8}).require_converged()
+def test_the_zero_start_is_explicit_with_a_continuation(_ch3_n8):
+    old = _ch3_n8.require_converged()
     new = old.model.with_params(p1=10.0).with_finite(6.0).with_numerics(nodes=5)
     d = ns.solve(new, past=old, continuation="stationary", max_evaluations=1)
     z = ns.solve(new, past=old, continuation="stationary", max_evaluations=1, start_policy="zero")
@@ -395,19 +405,19 @@ def test_to_dict_carries_the_behaviour_and_omits_only_provenance():
 
 # ---------------------------------------------------------------- numerics given directly, and no warnings
 
-def test_solve_takes_the_numerics_fields_directly_again():
+def test_solve_takes_the_numerics_fields_directly_again(_ch3_n6):
     # solve(m, nodes=6) is solve(m, {"nodes": 6}) since 1.1 (refused 0.6 to 1.0, when two routes were one too many;
     # with ModelBuilder gone, the keyword is the plain way to say it)
     m = example("ch3_two_player")
-    assert ns.solve(m, nodes=6).costs == ns.solve(m, Numerics(nodes=6)).costs
+    assert ns.solve(m, nodes=6).costs == _ch3_n6.costs
     assert ns.solve(m, Numerics(nodes=6), settings=Settings(anderson_m=3)).settings.anderson_m == 3   # settings is a Numerics field
     with pytest.raises(TypeError, match="unknown option"):
         ns.solve(m, Numerics(nodes=6), bogus=3)
-    assert ns.solve(m, Numerics(nodes=6)).numerics.nodes == 6
+    assert _ch3_n6.numerics.nodes == 6
 
 
-def test_transition_takes_the_numerics_fields_directly_too():
-    old = ns.solve(example("ch3_two_player").with_numerics(nodes=6)).require_converged()
+def test_transition_takes_the_numerics_fields_directly_too(_ch3_n6):
+    old = _ch3_n6.require_converged()
     new = example("ch3_two_player").with_params(p1=10.0)
     assert ns.transition(old, new, 3.0, nodes=6).numerics.nodes == 6
     with pytest.raises(TypeError, match="unknown option"):

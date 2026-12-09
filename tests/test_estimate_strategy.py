@@ -56,8 +56,8 @@ def test_strategy_projects_back_to_the_control(res):
 def test_strategy_refuses_delays():
     m = dict(CH1); m["agents"] = {k: dict(v) for k, v in CH1["agents"].items()}
     m["agents"]["player1"]["signals"] = {"y1": {"drift": {"X": "sqrt(p1)"}, "noise": {"w1": 1}, "delay": 0.2}}
-    m["numerics"] = {"nodes": 8}
-    r = ns.solve(m)
+    m["numerics"] = {"nodes": 4}
+    r = ns.solve(m, max_evaluations=1, diagnostics=False)
     with pytest.raises(NotImplementedError):
         r.strategy("D1")
 
@@ -94,8 +94,13 @@ def test_the_three_forms_are_one_model(tmp_path):
     assert back.to_dict(numeric=True) == eq.to_dict(numeric=True) and "observes" in path.read_text()
 
 
-def test_costs_keep_the_loss_constant():
-    r = ns.solve(EQ)
+@pytest.fixture(scope="module")
+def eq_res():
+    return ns.solve(EQ)
+
+
+def test_costs_keep_the_loss_constant(eq_res):
+    r = eq_res
     for a, b in (("player1", 1.0), ("player2", -1.0)):
         parts = r.cost_parts[a]
         assert abs(parts["constant"] - b * b * 1.0) < 1e-12                        # b^2 over [0, T = 1]
@@ -111,8 +116,8 @@ def test_a_drift_term_needs_its_dt():
         ns.Model.from_dict(bad)
 
 
-def test_response_follows_one_shock():
-    r = ns.solve(EQ)
+def test_response_follows_one_shock(eq_res):
+    r = eq_res
     t = np.array([0.0, 0.5, 1.0])
     x = r.response("X", to="W0", at=0.0).over(t)
     assert np.allclose(x, r.kernel("X", "W0").at(t, np.zeros(3)))

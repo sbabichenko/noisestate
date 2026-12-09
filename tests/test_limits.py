@@ -39,10 +39,15 @@ def test_graded_breakpoints_cut_both_ends():
     assert graded_breakpoints(1.0, 0.5) == [0.0, 1.0]                       # a first width of half the horizon: one panel
 
 
-def test_a_horizon_one_panel_resolves_is_solved_as_before():
+@pytest.fixture(scope="module")
+def lqg1():
+    return ns.solve(lqg(1.0))
+
+
+def test_a_horizon_one_panel_resolves_is_solved_as_before(lqg1):
     """T = 1 at 12 nodes passes the resolution check on the one panel: no grading, no breakpoints recorded, and the same
     numbers as with the grading switched off."""
-    res = ns.solve(lqg(1.0))
+    res = lqg1
     off = ns.solve(lqg(1.0), {"settings": {"auto_panels_max": 0}})
     assert res.numerics.breakpoints is None and "graded" not in res.message
     assert res.costs == off.costs and np.array_equal(res.maps["a"], off.maps["a"])
@@ -167,7 +172,7 @@ def test_the_wedge_at_high_precision_is_cheap_and_warns():
     assert max(res.representation_error.values()) < 1e-5
 
 
-def test_fast_then_sharpen():
+def test_fast_then_sharpen(lqg1):
     """The browser's hook: the one panel with the automatic grids off (fast), its res.panels naming the time-scale grid, then
     res.sharpen() on it, started from the fast answer."""
     fast = ns.solve(tug(1000.0), {"settings": {"auto_panels_max": 0}}, diagnostics=False)
@@ -175,7 +180,7 @@ def test_fast_then_sharpen():
     sharp = fast.sharpen(diagnostics=False)
     assert sharp.numerics.breakpoints == [0.0, 0.125, 0.375, 1.0] and sharp.converged
     assert sharp.evaluations < 15 and abs(sharp.costs["player1"] / 1.4247318249 - 1) < 1e-7
-    one = ns.solve(lqg(1.0))
+    one = lqg1
     assert one.panels["resolved"] and one.panels["suggested"] is None and one.sharpen() is one
 
 

@@ -48,24 +48,32 @@ class _nothing:
         return False
 
 
+@pytest.fixture(scope="module")
+def _pair_solves():
+    out = {}
+    for kind in ("stationary", "finite"):
+        m = game(kind, nodes=20 if kind == "stationary" else 10)
+        for variable in ("actions", "maps"):
+            out[(kind, variable)] = ns.solve(m, variable=variable).require_converged()
+    return out
+
+
 @pytest.mark.parametrize("kind, ref, tol", [("stationary", {"a0": 0.74516970, "a1": 0.74047157}, 4e-5),
                                             ("finite", {"a0": 0.2998536, "a1": 0.2994444}, 2e-5)])
-def test_the_instant_observers_equilibrium_is_the_references(kind, ref, tol):
+def test_the_instant_observers_equilibrium_is_the_references(_pair_solves, kind, ref, tol):
     """Measured: stationary 0.745169719 / 0.740471594 (the reference's limit to 2e-9), finite 0.299853628 / 0.299444491
     (7e-8).  Before: stationary actions 0.7477594 / 0.7382325 and maps 0.7471598 / 0.7404032; finite a0 0.2998604."""
-    m = game(kind, nodes=20 if kind == "stationary" else 10)
     for variable in ("actions", "maps"):
-        res = ns.solve(m, variable=variable).require_converged()
+        res = _pair_solves[(kind, variable)]
         for a, v in ref.items():
             assert res.costs[a] == pytest.approx(v, abs=tol), (variable, a)
 
 
 @pytest.mark.parametrize("kind", ["stationary", "finite"])
-def test_actions_and_maps_agree_and_the_maps_represent_the_action(kind):
+def test_actions_and_maps_agree_and_the_maps_represent_the_action(_pair_solves, kind):
     """The representation error is the projection's again (2e-6, 5e-11 at 14 and 20 nodes; it was 0.37 at every count)
     and the two iteration variables reach one equilibrium."""
-    m = game(kind, nodes=20 if kind == "stationary" else 10)
-    a, b = ns.solve(m, variable="actions"), ns.solve(m, variable="maps")
+    a, b = _pair_solves[(kind, "actions")], _pair_solves[(kind, "maps")]
     assert max(a.representation_error.values()) < 1e-8 and max(b.representation_error.values()) < 1e-8
     for k in a.costs:
         assert abs(a.costs[k] - b.costs[k]) < 1e-9

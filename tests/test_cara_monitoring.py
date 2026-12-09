@@ -50,6 +50,17 @@ def _responses(res, times):
     return res.deviation_response("p1", ["X1", "D1", "X2", "D2"]).over(np.asarray(times), np.full(len(times), 0.2))
 
 
+_SOLVED = {}
+
+
+def _solve_case(monitor_ref, case):
+    if case not in _SOLVED:
+        ref = monitor_ref[case]
+        th = ref["params"]["theta"]
+        _SOLVED[case] = ns.solve(follower(*th, udw=tuple(ref["params"].get("udw", (0.0, 0.0)))), diagnostics=False)
+    return _SOLVED[case]
+
+
 @pytest.mark.parametrize("case, tol, tol_J", [("neutral", 1e-4, 3e-6), ("both 1", 1e-4, 3e-6), ("responder 1", 1e-4, 3e-6),
                                               ("deviator 1.5", 1e-4, 3e-6), ("both 1, own integrals", 1.5e-3, 3e-4)])
 def test_privy_responses_match_the_brute_force(monitor_ref, case, tol, tol_J):
@@ -60,8 +71,7 @@ def test_privy_responses_match_the_brute_force(monitor_ref, case, tol, tol_J):
     (7e-4 on D1 and 1.3e-4 on J at 14 nodes, 3.5e-4 and 7e-5 at 18; the reference's limit is stable to 1e-6 when n = 160,
     200 are added)."""
     ref = monitor_ref[case]
-    th = ref["params"]["theta"]
-    res = ns.solve(follower(*th, udw=tuple(ref["params"].get("udw", (0.0, 0.0)))), diagnostics=False)
+    res = _solve_case(monitor_ref, case)
     assert res.converged
     lim = ref["limit"]
     got = _responses(res, ref["levels"][0]["times"])
@@ -75,17 +85,18 @@ def test_without_the_seed_term_the_responses_are_wrong(monitor_ref, monkeypatch)
     """The risk-neutral response condition f^xi = 0 with the risk-averse profile misses the reference by 0.1 to 1: the term
     is what makes the match."""
     from noisestate import risk
+    start = _solve_case(monitor_ref, "responder 1").maps
     monkeypatch.setattr(risk.Tilt, "seed_operator", lambda self, ui, Zw: np.zeros((self.geo.N, len(self.c.prim) * self.geo.N)))
     ref = monitor_ref["responder 1"]
-    res = ns.solve(follower(*ref["params"]["theta"], nodes=10), diagnostics=False)
+    res = ns.solve(follower(*ref["params"]["theta"]), diagnostics=False, start_from=start)
     got = _responses(res, ref["levels"][0]["times"])
     assert np.abs(got[:, 3] - np.array(ref["limit"]["D2"])).max() > 0.1
 
 
 def test_a_risk_neutral_responder_needs_no_term():
     """theta = 0 takes the risk-neutral path: a model whose agents all have risk_aversion 0 solves as one without the key."""
-    a = ns.solve(follower(0.0, 0.0, nodes=8), diagnostics=False)
-    d = follower(0.0, 0.0, nodes=8).to_dict()
+    a = ns.solve(follower(0.0, 0.0, nodes=6), diagnostics=False)
+    d = follower(0.0, 0.0, nodes=6).to_dict()
     for ag in d["agents"].values():
         ag.pop("risk_aversion", None)
     b = ns.solve(ns.Model.from_dict(d), diagnostics=False)
@@ -97,9 +108,10 @@ def test_the_seed_spike_in_an_integral_is_counted(monitor_ref, monkeypatch):
     """With the own-control integrals the seed spike itself loads on the shock of its instant (seed_constant): without that
     term the deviator's own continuation misses the reference by 0.2 and more."""
     from noisestate import risk
+    start = _solve_case(monitor_ref, "both 1, own integrals").maps
     monkeypatch.setattr(risk.Tilt, "seed_constant", lambda self, ui, Zw, spread: np.zeros(self.geo.N))
     ref = monitor_ref["both 1, own integrals"]
-    res = ns.solve(follower(*ref["params"]["theta"], nodes=10, udw=tuple(ref["params"]["udw"])), diagnostics=False)
+    res = ns.solve(follower(*ref["params"]["theta"], udw=tuple(ref["params"]["udw"])), diagnostics=False, start_from=start)
     got = _responses(res, ref["levels"][0]["times"])
     assert np.abs(got[:, 0] - np.array(ref["limit"]["X1"])).max() > 0.1
 

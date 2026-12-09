@@ -82,24 +82,39 @@ def test_a_transition_closed_by_the_games_end_has_nothing_to_settle_against():
     assert "model" not in (prior.horizon.past or {}) and "past window" not in applies
 
 
-def test_no_shipped_example_reports_a_check_as_missing():
+@pytest.fixture(scope="module")
+def ch3_res():
+    return ns.solve(example("ch3_two_player"))
+
+
+@pytest.fixture(scope="module")
+def ch3_stab(ch3_res):
+    return ch3_res.stability()
+
+
+@pytest.fixture(scope="module")
+def prec5_res():
+    return ns.solve(ns.example("ch3_precision_change"), {"nodes": 5})
+
+
+def test_no_shipped_example_reports_a_check_as_missing(prec5_res):
     """MISSING means "applicable, supported, was to run, produced no record" -- the status that says
     INVESTIGATE THIS.  It fired routinely on correct models, which is how a status stops meaning
     anything.  Nothing shipped should produce one."""
     coarse = {"ch3_precision_change": {"nodes": 5}, "ch5_cycle_market": {"nodes": 6},
               "kyle_back_prior": {"nodes": 8}}
     for name in ns.examples():
-        res = ns.solve(ns.example(name), coarse.get(name))
+        res = prec5_res if name == "ch3_precision_change" else ns.solve(ns.example(name), coarse.get(name))
         missing = [c for c, st in res.diagnostics.statuses.items() if st is Status.MISSING]
         assert not missing, f"{name}: {missing} reported MISSING"
 
 
-def test_a_failing_past_window_blocks_acceptance():
+def test_a_failing_past_window_blocks_acceptance(prec5_res):
     """It failed, was printed as PAST WINDOW TOO SHORT, and could not block: `past window` was a row
     the result emitted and not a name any policy knew.  Emitted is not the same as known -- the third
     gap of this shape, after NOT_APPLICABLE-vs-UNSUPPORTED and applicable-vs-emitted.
     """
-    res = ns.solve(ns.example("ch3_precision_change"), {"nodes": 5})
+    res = prec5_res
     failing = {d["name"].split(":", 1)[0] for d in res.diagnostics.rows if d["ok"] is False}
     assert "past window" in failing                                  # the guard fires
     blocking = {b.check for b in res.diagnostics.assess().blocking}
@@ -147,25 +162,23 @@ def test_an_assessment_reports_every_applicable_check_not_only_the_blocking_ones
     assert verdict.blocking == () if verdict.accepted else verdict.blocking
 
 
-def test_a_blocked_check_keeps_the_measurement_and_the_fix():
+def test_a_blocked_check_keeps_the_measurement_and_the_fix(ch3_res):
     """A FAILED check already carries both in its flag text; a generic reason would throw away the
     number and the action, and "raise horizon.window" is the point of reporting it."""
-    res = ns.solve(example("ch3_two_player"))
-    verdict = res.diagnostics.assess()
+    verdict = ch3_res.diagnostics.assess()
     blocked = {b.check: b for b in verdict.blocking}
     assert "window" in blocked and blocked["window"].status is Status.FAILED
     assert "WINDOW TOO SHORT" in blocked["window"].reason and "horizon.window" in blocked["window"].reason
 
 
-def test_the_exceptions_are_siblings_so_neither_catches_the_other():
+def test_the_exceptions_are_siblings_so_neither_catches_the_other(ch3_res):
     assert issubclass(ns.ConvergenceError, ns.ResultValidationError)
     assert issubclass(ns.DiagnosticsError, ns.ResultValidationError)
     assert not issubclass(ns.DiagnosticsError, ns.ConvergenceError)
     assert not issubclass(ns.ConvergenceError, ns.DiagnosticsError)
-    res = ns.solve(example("ch3_two_player"))              # converged, and a guard failed
-    assert res.converged
+    assert ch3_res.converged
     with pytest.raises(ns.DiagnosticsError) as caught:
-        res.require_ok()
+        ch3_res.require_ok()
     assert caught.value.assessment.blocking                 # the assessment travels with the error
 
 
@@ -179,53 +192,47 @@ def test_the_verification_minimum_is_not_a_policy_and_cannot_be_weakened_by_one(
 
 # ------------------------------------------------------------------ stability: PART 4
 
-def test_the_spectrum_is_always_computed_only_the_interpretation_is_gated():
+def test_the_spectrum_is_always_computed_only_the_interpretation_is_gated(ch3_stab):
     """The Jacobian at a non-fixed point is a legitimate object.  Labelling its spectrum
     "equilibrium stability" is the error, not computing it."""
-    res = ns.solve(example("ch3_two_player"))
-    st = res.stability()
+    st = ch3_stab
     assert st.radius > 0 and st.eigenvalues and st.method            # always computed
     assert st.fixed_point_residual >= 0 and st.residual_norm         # the evidence, always
     assert st.verified is False                                      # while D4 is open
     assert (st.full_response, st.adjusted_response, st.adjusted_radius_bound) == (None, None, None)
 
 
-def test_the_classification_fields_are_present_and_none_never_absent():
+def test_the_classification_fields_are_present_and_none_never_absent(ch3_stab):
     """Removing them conditionally would make attribute access depend on the data."""
-    st = ns.solve(example("ch3_two_player")).stability()
     for field in ("full_response", "adjusted_response", "adjusted_radius_bound", "adjustment"):
-        assert hasattr(st, field)
+        assert hasattr(ch3_stab, field)
 
 
-def test_verification_names_every_failing_condition_not_only_the_first():
+def test_verification_names_every_failing_condition_not_only_the_first(ch3_stab):
     """ch3_two_player fails the window guard AND waits on D4, so it is unverified twice over.
     Even once D4 lands, that model stays unclassified until its window is fixed."""
-    st = ns.solve(example("ch3_two_player")).stability()
-    assert len(st.unverified_reasons) >= 2
-    assert any("residual criterion" in r for r in st.unverified_reasons)
-    assert any("window" in r for r in st.unverified_reasons)
+    assert len(ch3_stab.unverified_reasons) >= 2
+    assert any("residual criterion" in r for r in ch3_stab.unverified_reasons)
+    assert any("window" in r for r in ch3_stab.unverified_reasons)
 
 
-def test_a_weak_policy_cannot_lower_the_verification_bar():
+def test_a_weak_policy_cannot_lower_the_verification_bar(ch3_res):
     """verified uses applicable(MINIMUM | policy.required, model).  The union is what stops
     Policy.EXPLORATORY producing verified=True on weaker evidence under the same label."""
-    res = ns.solve(example("ch3_two_player"))
-    lenient = res.stability(policy=Policy.EXPLORATORY)
+    lenient = ch3_res.stability(policy=Policy.EXPLORATORY)
     assert lenient.verified is False
     assert any("window" in r for r in lenient.unverified_reasons)     # not in EXPLORATORY.required
     assert lenient.full_response is None
 
 
-def test_the_payload_carries_the_verification_evidence_not_just_the_radius():
+def test_the_payload_carries_the_verification_evidence_not_just_the_radius(ch3_res, ch3_stab):
     """A radius with no statement about whether the point is an equilibrium invites the reader to
     treat the spectrum as equilibrium stability, which is the misreading PART 4 exists to prevent."""
-    res = ns.solve(example("ch3_two_player"))
-    res.stability()
-    block = res.to_dict()["stability"]
+    block = ch3_res.to_dict()["stability"]
     assert set(block) >= {"radius", "verified", "fixed_point_residual", "residual_norm",
                           "residual_tolerance", "unverified_reasons"}
     assert block["verified"] is False and block["residual_tolerance"] is None
-    assert ns.schema.validate(res.to_dict(), "payload") == []
+    assert ns.schema.validate(ch3_res.to_dict(), "payload") == []
 
 
 def test_compare_reports_the_dynamics_rather_than_deciding_them():

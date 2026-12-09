@@ -1,7 +1,14 @@
+import pytest
 import noisestate as ns
 from noisestate import engines
 from noisestate.diagnostics import Status
 from helpers import example_path, example_dict
+
+
+@pytest.fixture(scope="module")
+def ch3_solved():
+    return ns.solve(example_path("ch3_two_player")).require_converged()
+
 
 def test_resolution_flag_and_stability_on_the_two_firm_market():
     """At 6 nodes per panel the two-firm cycle market is under-resolved and the result says so; the
@@ -11,7 +18,7 @@ def test_resolution_flag_and_stability_on_the_two_firm_market():
     coarse = ns.solve(build(N=2, L=6.0, nodes=6, unit_range=3.0), tol=1e-8).require_converged()
     assert coarse.diagnostics.statuses["resolution"] is Status.FAILED and "UNDER-RESOLVED" in coarse.summary()
     d = build(N=2, L=6.0, nodes=14, unit_range=3.0).to_dict(); d["ties"] = []
-    ra = ns.solve(ns.Model.from_dict(d), tol=1e-8).require_converged(); rm = ns.solve(ns.Model.from_dict(d), {"variable": "maps"}, tol=1e-8).require_converged()
+    ra = ns.solve(ns.Model.from_dict(d), tol=1e-8, diagnostics=False).require_converged(); rm = ns.solve(ns.Model.from_dict(d), {"variable": "maps"}, tol=1e-8).require_converged()
     assert abs(ra.costs["firm0"] - rm.costs["firm0"]) < 1e-3
     st = rm.stability(); assert st.fixed_point_residual < 1e-6 and st.radius > 0 and "stability" in rm.to_dict()
     # the two-firm market's negative curvature is the window's truncation of the lagged loss terms (README): the
@@ -20,8 +27,8 @@ def test_resolution_flag_and_stability_on_the_two_firm_market():
     assert "window edge" in rm.summary() and any(d["name"] == "second_order_edge:firm0" for d in rm.diagnostics.rows)
 
 
-def test_stability_of_the_chapter_3_game_and_finite_engine():
-    r = ns.solve(example_path("ch3_two_player")).require_converged(); s = r.stability()
+def test_stability_of_the_chapter_3_game_and_finite_engine(ch3_solved):
+    s = ch3_solved.stability()
     assert s.stable and s.radius < 1.0 and s.fixed_point_residual < 1e-8
     df = example_dict("ch1_two_player_finite"); df.setdefault("numerics", {})["nodes"] = 6
     rf = ns.solve(ns.Model.from_dict(df)).require_converged(); sf = rf.stability()

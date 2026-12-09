@@ -46,10 +46,20 @@ def refs():
         return json.load(f)
 
 
+_SOLVED = {}
+
+
+def _ch1_solve(theta=(1.0, 1.0), nodes=12, p2=None, r2=None, diagnostics=False):
+    key = (theta, nodes, p2, r2, diagnostics)
+    if key not in _SOLVED:
+        _SOLVED[key] = ns.solve(ch1(theta, nodes=nodes, p2=p2, r2=r2), diagnostics=diagnostics)
+    return _SOLVED[key]
+
+
 # ------------------------------------------------------------------------------------------------ theta = 0 is today's solve
 def test_zero_risk_aversion_is_the_risk_neutral_solve_bit_for_bit():
     """An explicit 0 takes the risk-neutral path: no correction, no continuation, the same maps to the bit."""
-    a, b = ns.solve(ch1((0.0, 0.0))), ns.solve(ns.load(ns.example("ch1_two_player_finite")))
+    a, b = _ch1_solve((0.0, 0.0), diagnostics=True), ns.solve(ns.load(ns.example("ch1_two_player_finite")))
     assert a.costs == b.costs and a.evaluations == b.evaluations
     for n in a.maps:
         assert np.array_equal(a.maps[n], b.maps[n])
@@ -64,7 +74,7 @@ def test_matches_the_brute_force_reference(refs, case, theta, kw):
     of the discrete reference (its discretisation error is O(1/n): 7e-3 relative at n = 100 on the entropic cost)."""
     ref = refs[case]
     ns_ = [r["n"] for r in ref["levels"]]
-    res = ns.solve(ch1(theta, **kw), diagnostics=False)
+    res = _ch1_solve(theta, **kw)
     assert res.converged
     for i, a in enumerate(("player1", "player2")):
         J = richardson([r["entropic"][i] for r in ref["levels"]], ns_)
@@ -84,7 +94,7 @@ def test_every_theta_of_the_symmetric_table(refs):
     for th in (0.0, 0.5, 1.5, 2.0):
         ref = refs[f"theta {th:g}"]
         ns_ = [r["n"] for r in ref["levels"]]
-        res = ns.solve(ch1((th, th)), diagnostics=False)
+        res = _ch1_solve((th, th))
         J.append(res.entropic_costs["player1"]); EC.append(res.costs["player1"])
         assert abs(J[-1] - richardson([r["entropic"][0] for r in ref["levels"]], ns_)) < 1e-6
         assert abs(EC[-1] - richardson([r["expected"][0] for r in ref["levels"]], ns_)) < 1e-6
@@ -120,7 +130,7 @@ def test_entropic_cost_is_stationary_in_the_own_strategy(extra):
     for nodes in (12, 16):
         d["numerics"]["nodes"] = nodes
         m = ns.Model.from_dict(d)
-        res = ns.solve(m, diagnostics=False)
+        res = _ch1_solve((1.0, 1.0), nodes=nodes) if not extra else ns.solve(m, diagnostics=False)
         sol = res.solver_class(m, **res.solver_kw)
         slopes[nodes] = np.abs(_slopes(res, sol, m.agents[0])).max()
     d0 = json.loads(json.dumps(d))
@@ -137,7 +147,7 @@ def test_krylov_solve_of_the_correction_is_the_assembled_one():
     whole system assembled column by column and solved directly."""
     from noisestate import finite_free
     m = ch1((1.0, 1.0))
-    res = ns.solve(m, diagnostics=False)
+    res = _ch1_solve((1.0, 1.0))
     sol = res.solver_class(m, **res.solver_kw)
     a = m.agents[0]
     captured = {}
@@ -227,7 +237,7 @@ def test_result_carries_the_entropic_cost_and_the_checks():
 def test_entropic_cost_converges_in_the_basis():
     """The Galerkin part of the correction and the eigenvalues it misses (their second-order term through the exact
     tr K^2): the entropic cost moves by less than 1e-8 between the default basis and one two and a half times larger."""
-    a = ns.solve(ch1((1.0, 1.0)), diagnostics=False)
+    a = _ch1_solve((1.0, 1.0))
     b = ns.solve(ch1((1.0, 1.0), settings={"risk_basis": 40}), diagnostics=False)
     assert abs(a.entropic_costs["player1"] - b.entropic_costs["player1"]) < 1e-8
     assert abs(a.costs["player1"] - b.costs["player1"]) < 1e-9

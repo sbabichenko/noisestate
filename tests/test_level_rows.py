@@ -45,9 +45,28 @@ def test_a_competitive_price_level_is_the_order_flow(instant):
 
 
 def _opaque(gamma, nodes=24):
-    d = market(gamma, transparent=False, nodes=nodes).to_dict()
-    t = d["agents"]["trader"]; t["signals"].pop("flow"); t["signals"]["quote"] = {"level": "P"}
-    return ns.Model.from_dict(d)
+    return ns.Model.from_dict({
+        "name": "market", "params": {"eps": 0.2, "gamma": gamma, "rho": 0.5, "sigma_Z": 1.0},
+        "shocks": ["wV", "wZ", "wY"], "states": {"V": "dwV", "Q": "-D dt - sigma_Z dwZ"},
+        "agents": {"mm": {"controls": "P", "observes": {"flow": "D dt + sigma_Z dwZ"}, "loss": "V D - P D + gamma Q^2"},
+                   "trader": {"controls": "D", "observes": {"y": "(V - P) dt + dwY", "quote": {"level": "P", "filter": True}},
+                              "loss": "-V D + P D + eps D^2"}},
+        "horizon": {"window": 8.0, "discount": "rho"}, "numerics": {"nodes": nodes}})
+
+
+@pytest.fixture(scope="module")
+def opaque_by_hand():
+    prev = None
+    for g in np.round(np.arange(0.0, 0.1001, 0.01), 3):
+        r = ns.solve(_opaque(float(g)), **({"start_from": prev.maps} if prev is not None else {}))
+        assert r.converged, (g, r.message)
+        prev = r
+    return prev
+
+
+@pytest.fixture(scope="module")
+def transparent_24():
+    return ns.solve(market(0.1, nodes=24))
 
 
 def test_the_level_row_round_trips_and_keeps_the_instant_reaction():
@@ -85,19 +104,15 @@ def test_the_opaque_market_is_competitive_without_an_inventory_cost():
     assert np.abs(a.kernel("D") - b.kernel("D")).max() < 1e-7
 
 
-def test_the_opaque_market_by_continuation_and_its_naive_trader():
+def test_the_opaque_market_by_continuation_and_its_naive_trader(opaque_by_hand, transparent_24):
     """Continued from the competitive market up the inventory weight (a cold start at gamma = 0.1 does not converge),
     then the naive trader's reading of a quote spike: a block at once, of the loss's reaction -1/(2 eps) plus its map on
     the quote at age 0, well short of the privy trader's -2.5 (Chapter 6: the quote read as noise flow)."""
-    prev = None
-    for g in np.round(np.arange(0.0, 0.1001, 0.01), 3):
-        r = ns.solve(_opaque(float(g)), **({"start_from": prev.maps} if prev is not None else {}))
-        assert r.converged, (g, r.message)
-        prev = r
+    prev = opaque_by_hand
     c = prev.compiled
     net = float((c.grid.interp([0.0]) @ prev.kernel("P"))[0, c.channels.index("wZ")])
     assert net == pytest.approx(1.212, abs=5e-3)                       # Lambda - P^Q; the chapter's 120 cells: 1.216
-    t = ns.solve(market(0.1, nodes=24))
+    t = transparent_24
     assert net < float((t.compiled.grid.interp([0.0]) @ t.kernel("P"))[0, 1]) - 0.05     # below the transparent market's
     block = -prev.deviation_response("mm", ["Q"]).over([0.0])[0, 0]
     g0 = float(prev.maps["trader"][0, 1, 0])
@@ -114,7 +129,7 @@ def _up(build, top=0.1, step=0.02):
     return prev
 
 
-def test_transparent_is_seeing_only_the_price_and_being_privy():
+def test_transparent_is_seeing_only_the_price_and_being_privy(transparent_24):
     """A trader privy to the market maker who sees only the quote (a level row) is the transparent market's trader, who
     sees the quote and the order flow: on the path the quote gives the flow, and off it the trader knows a deviation for
     what it is.  The privy trader's instant reaction to a quote spike is its loss's alone (a spike is no news to it),
@@ -123,7 +138,7 @@ def test_transparent_is_seeing_only_the_price_and_being_privy():
         d = market(g, nodes=24).to_dict()
         t = d["agents"]["trader"]; t["signals"].pop("flow"); t["signals"]["quote"] = {"level": "P"}
         return ns.Model.from_dict(d)
-    a = ns.solve(market(0.1, nodes=24)); b = _up(price_only)
+    a = transparent_24; b = _up(price_only)
     ages = np.array([0.0, 0.5, 2.0])
     va = a.deviation_response("mm", ["Q", "D", "P"]).over(ages); vb = b.deviation_response("mm", ["Q", "D", "P"]).over(ages)
     assert np.abs(va - vb).max() < 1e-8
@@ -152,16 +167,13 @@ def test_one_privy_and_one_naive_trader_against_one_market_maker():
     assert 0.5 < 2.5 - gB < 1.0
 
 
-def test_the_naive_readers_response_to_a_shading_by_forward_simulation():
+def test_the_naive_readers_response_to_a_shading_by_forward_simulation(opaque_by_hand):
     """Independent of the deviation-response machinery: a forward simulation in discrete time of the opaque market with
     no shocks and a narrow unit-area shading of the quote, the market maker quoting by its rule (its map on the flow)
     and the trader acting by its instant reaction plus its maps on its signal and on the quote's increments.  Its
     orders during the shading tend to the block h + g(0+) as the shading narrows (Richardson on two widths), and in all
     it buys back almost everything it sold (Chapter 6's +0.22 in total came from a coarse, path-dependent solver)."""
-    prev = None
-    for g in np.round(np.arange(0.0, 0.1001, 0.01), 3):
-        prev = ns.solve(_opaque(float(g)), **({"start_from": prev.maps} if prev is not None else {}))
-    res = prev
+    res = opaque_by_hand
     c = res.compiled; names = [s.name for s in res.model.agents[1].signals]
     h = c.instant_loads["D"]["P"]
 
@@ -205,7 +217,7 @@ def test_a_naive_player_who_also_sees_what_moves_the_quote_is_warned():
         assert not any("sees the level" in str(x.message) for x in w)
 
 
-def test_continue_from_reaches_a_market_a_cold_start_does_not():
+def test_continue_from_reaches_a_market_a_cold_start_does_not(opaque_by_hand):
     """solve(m, continue_from={"gamma": 0}): Chapter 6's opaque market at gamma = 0.1 by continuation from the
     cost-free corner, the same point as stepping there by hand; unknown parameters are refused with a hint.  A cold
     start on simultaneous best responses does not reach it; the sequential ones (the default here) do, to the same
@@ -215,7 +227,6 @@ def test_continue_from_reaches_a_market_a_cold_start_does_not():
     r = ns.solve(_opaque(0.1), continue_from={"gamma": 0.0})
     assert np.abs(ns.solve(_opaque(0.1)).require_converged().kernel("P") - r.kernel("P")).max() < 1e-8
     assert r.converged and r.continued[0] == (0.0, "converged") and r.continued[-1][0] == 1.0
-    by_hand = _up(_opaque, step=0.01)
-    assert np.abs(r.kernel("P") - by_hand.kernel("P")).max() < 1e-7
+    assert np.abs(r.kernel("P") - opaque_by_hand.kernel("P")).max() < 1e-7
     with pytest.raises(ValueError, match="did you mean gamma"):
         ns.solve(_opaque(0.1), continue_from={"gama": 0.0})

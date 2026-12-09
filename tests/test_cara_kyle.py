@@ -50,10 +50,20 @@ def refs():
         return json.load(f)
 
 
+_SOLVED = {}
+
+
+def _kyle_solve(theta=0.0, nodes=8, **kw):
+    key = (theta, nodes, tuple(sorted(kw.items())))
+    if key not in _SOLVED:
+        _SOLVED[key] = ns.solve(kyle(theta, nodes=nodes, **kw), diagnostics=False)
+    return _SOLVED[key]
+
+
 def test_zero_risk_aversion_with_a_past_is_the_risk_neutral_solve_bit_for_bit():
     d = kyle(0.0).to_equations()
     d["agents"]["trader1"]["risk_aversion"] = 0.0
-    a, b = ns.solve(ns.Model.from_dict(d), diagnostics=False), ns.solve(kyle(0.0), diagnostics=False)
+    a, b = ns.solve(ns.Model.from_dict(d), diagnostics=False), _kyle_solve(0.0)
     assert a.costs == b.costs and a.evaluations == b.evaluations
     for n in a.maps:
         assert np.array_equal(a.maps[n], b.maps[n])
@@ -63,7 +73,7 @@ def test_zero_risk_aversion_with_a_past_is_the_risk_neutral_solve_bit_for_bit():
 def test_a_fixed_value_makes_the_wealth_the_flow():
     """With V drawn once, the terminal wealth and the fundamental-valued flow are the same random variable: the
     same equilibrium and the same entropic cost."""
-    a, b = ns.solve(kyle(1.0), diagnostics=False), ns.solve(kyle(1.0, wealth=False), diagnostics=False)
+    a, b = _kyle_solve(1.0), _kyle_solve(1.0, wealth=False)
     assert abs(a.entropic_costs["trader1"] - b.entropic_costs["trader1"]) < 1e-7      # the terminal read against the flow's
     assert abs(a.costs["trader1"] - b.costs["trader1"]) < 1e-7                          # quadrature at 8 nodes
 
@@ -74,7 +84,7 @@ def test_matches_the_brute_force_reference(refs, theta):
     noise trade at s = 0.05, and the market maker's error variance of V at t = 0.1, 0.3, 0.5, 0.8, against the
     reference's limit (its own spread over the levels' fits is below 1e-6 on the costs)."""
     ref = refs["limit"][f"{theta:g}"]
-    res = ns.solve(kyle(theta, nodes=12), diagnostics=False)
+    res = _kyle_solve(theta, nodes=12)
     assert res.converged
     assert abs(res.entropic_costs["trader1"] - ref["entropic"]) < 2e-7
     assert abs(res.costs["trader1"] - ref["expected"]) < 2e-7
@@ -112,7 +122,7 @@ def test_entropic_cost_is_stationary_in_the_insiders_strategy():
     spectrum has zero slope at the solution along three smooth directions of the insider's map (its discrete weights on
     the initial shock included), against slopes above 1e-3 at the risk-neutral equilibrium judged by the same objective."""
     m = kyle(2.0, nodes=12)
-    res = ns.solve(m, diagnostics=False)
+    res = _kyle_solve(2.0, nodes=12)
     sol = res.solver_class(m, **res.solver_kw)
     a = next(x for x in m.agents if x.name == "trader1")
     c = sol.c; nd = res.maps["trader1"].shape[2] - c.N
@@ -126,7 +136,7 @@ def test_entropic_cost_is_stationary_in_the_insiders_strategy():
             out.append((_entropic(sol, a, up) - _entropic(sol, a, dn)) / (2 * h))
         return np.abs(np.array(out))
     at = slopes(res.maps).max()
-    far = slopes(ns.solve(kyle(0.0, nodes=12), diagnostics=False).maps).min()
+    far = slopes(_kyle_solve(0.0, nodes=12).maps).min()
     assert far > 1e-3 and at < 1e-6 * far, (at, far)
 
 

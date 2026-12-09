@@ -21,7 +21,6 @@ import noisestate as ns                                             # noqa: E402
 from noisestate._settings import Settings                           # noqa: E402
 from noisestate.diagnostics import Policy, Status                   # noqa: E402
 from cells import FiniteSolver                                      # noqa: E402
-from helpers import example                                         # noqa: E402
 
 EX = os.path.join(HERE, "..", "examples")
 
@@ -110,8 +109,8 @@ def test_diagnostics_off_is_accepted():
     assert cells(d, nodes=12, diagnostics=False).converged
 
 
-def test_every_predicate_name_returns_a_real_bool():
-    res = cells(example("ch1_two_player_finite"), nodes=8, diagnostics=False)
+def test_every_predicate_name_returns_a_real_bool(ch1_cells):
+    res = ch1_cells
     checked = 0
     for obj in (res, res.model):
         for n in dir(obj):
@@ -183,10 +182,15 @@ def _diag(nodes=8):
     return cells(model("finite", nodes=nodes))
 
 
-def test_an_engine_that_cannot_run_a_required_check_is_refused_not_excused():
+@pytest.fixture(scope="module")
+def diag_cells():
+    return _diag()
+
+
+def test_an_engine_that_cannot_run_a_required_check_is_refused_not_excused(diag_cells):
     """The cell engine computes neither a representation error nor a second-order form; before the
     diagnostics contract it passed the whole verdict while running two fewer checks than the others."""
-    res = _diag()
+    res = diag_cells
     st = res.diagnostics.statuses
     assert st["resolution"] is Status.UNSUPPORTED and st["second_order"] is Status.UNSUPPORTED
     verdict = res.diagnostics.assess()
@@ -196,8 +200,8 @@ def test_an_engine_that_cannot_run_a_required_check_is_refused_not_excused():
         res.require_ok()
 
 
-def test_a_weaker_policy_is_legitimate_and_must_be_named():
-    res = _diag()
+def test_a_weaker_policy_is_legitimate_and_must_be_named(diag_cells):
+    res = diag_cells
     assert not res.diagnostics.assess(Policy.PUBLICATION).accepted
     assert res.diagnostics.assess(Policy.EXPLORATORY).accepted
     assert res.require_ok(Policy.EXPLORATORY) is res
@@ -217,18 +221,18 @@ def test_a_check_this_engine_cannot_build_is_unsupported_not_inapplicable():
     assert ns.solve(model("finite", nodes=10)).diagnostics.statuses["second_order"] is Status.PASSED
 
 
-def test_the_payload_carries_every_status_and_the_policy_that_judged_them():
-    payload = _diag().to_dict()["assessment"]
+def test_the_payload_carries_every_status_and_the_policy_that_judged_them(diag_cells):
+    payload = diag_cells.to_dict()["assessment"]
     assert payload["policy"] == "publication" and payload["accepted"] is False
     assert payload["statuses"]["resolution"] == "unsupported"
     assert payload["uncomputed"] == ["resolution", "second_order"]
 
 
-def test_the_cli_says_cannot_be_checked_rather_than_failed(capsys):
+def test_the_cli_says_cannot_be_checked_rather_than_failed(capsys, ch1_cells):
     """--require-ok on a result whose checks the engine cannot run: "cannot be checked here", not "failed", and
     a weaker standard is accepted once it is named (cli._exit_code, what `noisestate solve` returns)."""
     from noisestate.cli import _exit_code
-    res = cells(example("ch1_two_player_finite"), nodes=10)
+    res = ch1_cells
     assert _exit_code(res, SimpleNamespace(require_ok=True, policy="publication")) == 1
     err = capsys.readouterr().err
     assert "cannot be checked here" in err and "second_order" in err

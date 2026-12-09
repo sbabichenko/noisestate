@@ -340,13 +340,24 @@ def test_delayed_rows_with_a_past_reproduce_the_stationary_maps():
         assert np.abs(r0.world - res.world).max() < 1e-8 and r0.settled < 5e-6
 
 
-def test_solve_routes_past_and_continuation_and_the_result_rebuilds_them():
+@pytest.fixture(scope="module")
+def _ch3_stat8():
+    return stationary(example("ch3_two_player"), 8)
+
+
+@pytest.fixture(scope="module")
+def _two_firm_stat():
+    m = two_firm_market(tau=1.0, L=2.0, nodes=5, unit_range=2.0, rP=0.1)
+    return m, ns.solve(m).require_converged()
+
+
+def test_solve_routes_past_and_continuation_and_the_result_rebuilds_them(_ch3_stat8):
     """noisestate.solve(model, past=, continuation=) hands both to the spectral finite engine, which records them
     in solver_kw: a solver rebuilt from the result (refine(), stability()) carries the same Past and the same
     StationaryResult; the payload's options.solver and its top level carry the continuation's provenance
     (kind, window, nodes, costs, window_tail), not its kernels, and it serialises."""
     m = example("ch3_two_player")
-    stat = stationary(m, 8)
+    stat = _ch3_stat8
     res = ns.solve(m.with_finite(6.0).with_numerics(nodes=8), past=stat, continuation="stationary", tol=1e-8).require_converged()
     assert res.solver_kw["past"] is res.past and res.solver_kw["continuation"] is res.continuation
     assert res.continuation is not stat and np.array_equal(res.continuation.world, stat.world)      # solved on the fly at horizon.nodes
@@ -393,14 +404,13 @@ def test_own_lagged_control_read_across_the_band_returns_the_stationary_maps(kin
 
 
 @pytest.mark.parametrize("T", [2.0, 3.0])
-def test_two_firm_market_as_its_own_transition_returns_the_stationary_maps(T):
+def test_two_firm_market_as_its_own_transition_returns_the_stationary_maps(_two_firm_stat, T):
     """examples/make_ch5_cycle_market.build(N=2) (tau = 1, L = 2, rP = 0.1; the ties and the linear terms
     dropped, 5 nodes) as its own past and continuation: the firms' prices and orders enter each other's rows
     and losses a lag behind, so every first-order condition reads controls across the band.  One best response
     from the stationary maps returns them to 2.3e-4 on every node at T = 2 and T = 3, the floor of the 5-node
     closed loop itself (1.4e-4 on P, 2.5e-4 on o against the stationary kernels); pinned at 5e-4."""
-    m = two_firm_market(tau=1.0, L=2.0, nodes=5, unit_range=2.0, rP=0.1)
-    stat = ns.solve(m).require_converged()
+    m, stat = _two_firm_stat
     dev, solver = one_shot_from_the_stationary_maps(m, stat, T, 5, unit=1.0)
     assert len(solver.c.g.pieces) == {2.0: 14, 3.0: 16}[T] and solver.c.N == {2.0: 350, 3.0: 400}[T]
     assert all(v.max() < 5e-4 for v in dev.values()), {k: v.max() for k, v in dev.items()}
@@ -467,7 +477,7 @@ def test_second_order_check_sees_the_initial_shock_columns():
 
 
 @pytest.mark.parametrize("T", [slow_param(1.0), 1.5])
-def test_same_model_identity_holds_below_the_window(T):
+def test_same_model_identity_holds_below_the_window(_ch3_stat8, T):
     """A horizon shorter than the past's window: Chapter 3 (L = 3) as its own past and continuation at T = 1 (one
     unit) and T = 1.5 (L/2), 8 nodes.  The strip is the rectangle [0, T] x [0, L]; the old shocks are still alive
     on the buffer, whose pieces above the line s = 0 carry the band (the cuts below L closed under the shift by
@@ -477,7 +487,7 @@ def test_same_model_identity_holds_below_the_window(T):
     same floor as at T = 6 (8 nodes: one-shot 6e-4 / 2.8e-3, kernels 2.8e-3 at T = 6; pinned at 1.5x).  T = 1.5 is
     fast (4 s); T = 1, whose unit-cut strip has four panels, is gated (13 s)."""
     m = example("ch3_two_player")
-    stat = stationary(m, 8)
+    stat = _ch3_stat8
     ref = same_model_solver(m, stat, 6.0, 8); rdev = one_shot_deviation(ref); rres = ref.solve(start_policy="stationary")
     solver = same_model_solver(m, stat, T, 8); c = solver.c; g = c.g
     assert c.T == T and g.L == 3.0 and c.buffer.any() and (g.upper & c.buffer).any()          # old shocks alive on the buffer
