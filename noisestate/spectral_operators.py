@@ -687,4 +687,4 @@ class PanelRows:
         pos = np.searchsorted(self.colidx, cols)
         if pos.size and not ((pos < self.colidx.size).all() and (self.colidx[pos] == cols).all()):
             raise AssertionError("a map column outside the panel's block")
-        return self.block[:, idx - self.lo][:, :, pos]
+        return self.block[:, (idx - self.lo)[:, None], pos[None, :]]

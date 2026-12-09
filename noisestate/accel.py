@@ -56,9 +56,13 @@ def anderson(F: Callable[[np.ndarray], np.ndarray], x0: np.ndarray, tol: float =
             Rm = np.stack(dR, axis=1)                                   # (n, m)
             A = Rm.T @ Rm
             A += reg * (np.trace(A) / A.shape[0] + 1e-300) * np.eye(A.shape[0])
-            gamma = np.linalg.solve(A, Rm.T @ r)
-            Xm = np.stack(dX, axis=1)
-            x_new = x + beta * r - (Xm + beta * Rm) @ gamma
+            try:
+                gamma = np.linalg.solve(A, Rm.T @ r)
+                Xm = np.stack(dX, axis=1)
+                x_new = x + beta * r - (Xm + beta * Rm) @ gamma
+            except np.linalg.LinAlgError:
+                dX.clear(); dR.clear()
+                x_new = x + beta * r
         else:
             x_new = x + beta * r
         r_new = F(x_new); evals += 1
@@ -192,7 +196,12 @@ def solve_fixed_point(F, z0, tol: float = 1e-10, verbose: bool = False, damping:
                 raise
             z2 = z
             note = f"newton polish failed ({e}) after {{n}} evaluations (residual {{r:.2e}})"
-        r2 = float(np.linalg.norm(Fb(z2)) / max(1.0, np.linalg.norm(z2)))
+        if np.all(np.isfinite(z2)):
+            r2 = float(np.linalg.norm(Fb(z2)) / max(1.0, np.linalg.norm(z2)))
+        elif state["best_x"] is not None:
+            z2, r2 = state["best_x"], state["best_rn"]
+        else:
+            r2 = np.inf
         msg.append(note.format(n=state["evals"] - ev, r=r2))
     except _Stop as stop:
         z2, r2 = state["best_x"], state["best_rn"]

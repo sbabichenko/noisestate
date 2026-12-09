@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Dict, FrozenSet, Tuple
 
 import numpy as np
 
-from .triangle import _scratch
+from .triangle import _scratch, _scratch_owner
 
 if TYPE_CHECKING:
     from .spectral_compiled import SpectralCompiled
@@ -320,7 +320,8 @@ def _panel_solve(within: Dict[Tuple[int, int], np.ndarray], rhs: np.ndarray, nP:
         b = rS.copy()
         if nC:
             rC = rhs[list(C)].reshape(nC, nc)
-            MSC = _scratch("panel_sc", (nS, nC)); MSC.fill(0.0)
+            _scratch_owner()["panel_rows"] = None
+            MSC = _scratch("panel_rows", (nS, nC)); MSC.fill(0.0)
             for (i, j), X in within.items():
                 MSC[pos[i] * Np:(pos[i] + 1) * Np, cpos[j] * Np:(cpos[j] + 1) * Np] = X
             b += MSC @ rC
@@ -329,10 +330,14 @@ def _panel_solve(within: Dict[Tuple[int, int], np.ndarray], rhs: np.ndarray, nP:
         if nC:
             z[list(C)] = (rC + 0.0).reshape(len(C), Np, nc)
         return z
-    # the blocks in work buffers (triangle._scratch): a panel's are made and dropped once per closed-loop solve
-    MSS = _scratch("panel_ss", (nS, nS)); MSC = _scratch("panel_sc", (nS, nC)); MCS = _scratch("panel_cs", (nC, nS))
-    for M in (MSS, MSC, MCS):
-        M.fill(0.0)
+    # share panel_rows for (MSS, MSC) (invalidating PanelRows' cached panel ownership, which is never live during
+    # closed_loop.solve) and update A -= MSC @ MCS in place via BLAS dgemm, eliminating panel_ss/panel_sc/panel_prod
+    _scratch_owner()["panel_rows"] = None
+    work = _scratch("panel_rows", (nS * nS + nS * nC,))
+    MSS = work[:nS * nS].reshape(nS, nS)
+    MSC = work[nS * nS:].reshape(nS, nC)
+    MCS = _scratch("panel_cs", (nC, nS))
+    work.fill(0.0); MCS.fill(0.0)
     for (i, j), X in within.items():
         if i in pos and j in pos:
             MSS[pos[i] * Np:(pos[i] + 1) * Np, pos[j] * Np:(pos[j] + 1) * Np] = X
@@ -347,7 +352,9 @@ def _panel_solve(within: Dict[Tuple[int, int], np.ndarray], rhs: np.ndarray, nP:
         A[np.diag_indices(nS)] += 1.0
         b = rS.copy()
         if nC:
-            A -= np.matmul(MSC, MCS, out=_scratch("panel_prod", (nS, nS))); b += MSC @ rC
+            from scipy.linalg.blas import dgemm
+            dgemm(-1.0, MCS.T, MSC.T, beta=1.0, c=A.T, overwrite_c=True)
+            b += MSC @ rC
         zS = np.linalg.solve(A, b)
         z[S] = zS.reshape(len(S), Np, nc)
         if nC:

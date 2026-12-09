@@ -55,7 +55,6 @@ class CompiledBase(KernelAlgebra):
               "terminal", "terminal_constant", "composite", "instant_loads", "levels", "integrals")
 
     def __init__(self, model: Model):
-        model.validate()
         self.model = model
         self.st = compile_structure(model)
         for k in self.FIELDS:

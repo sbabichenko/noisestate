@@ -334,34 +334,59 @@ class Compiled(CompiledBase):
         if not D:
             return D, None
         IMG = np.zeros((n, ncol))
-        live = {s: {nm for nm in self.prim if Ds[self.block(nm)].any()} for s, Ds in D.items()}
+        # Per shift s, precompute each live primary's nonzero column indices and slice once (impulse columns are sparse).
+        live: Dict[float, Dict[str, Tuple[np.ndarray, np.ndarray]]] = {}
+        for s, Ds in D.items():
+            ls = {}
+            for nm in self.prim:
+                Dp = Ds[self.block(nm)]
+                nz = np.flatnonzero(Dp.any(axis=0))
+                if nz.size:
+                    ls[nm] = (nz, np.ascontiguousarray(Dp[:, nz]))
+            live[s] = ls
+        conv_cache: Dict[tuple, np.ndarray] = {}
         for a in self.model.agents:
             if a.name in off:
                 continue
             g = maps[a.name]
             per_row = [self.row_terms(a.name, r, excl)[0] for r in range(len(a.signals))]
-            need = sorted({round(t + s, 12) for terms in per_row for nm, lst in terms.items() for s in D if nm in live[s] for t, _ in lst})
+            # Keep only active (r, sh, cf, nz, Dp_nz) tuples once; skip agents whose rows read nothing live in D
+            entries = []
+            need_set = set()
+            for r, terms in enumerate(per_row):
+                for nm, lst in terms.items():
+                    for s, ls in live.items():
+                        hit = ls.get(nm)
+                        if hit is None:
+                            continue
+                        nz, Dp_nz = hit
+                        for t, cf in lst:
+                            sh = round(t + s, 12)
+                            entries.append((r, sh, cf, nz, Dp_nz))
+                            need_set.add(sh)
+            if not entries:
+                continue
             for ui, u in enumerate(a.controls):
                 bl = self.block(u)
-                ops = self._conv_left_by_shift(g[ui], need)            # (nR, N, N) per shift, every row's map at once
-                for r, terms in enumerate(per_row):
-                    for nm, lst in terms.items():
-                        for s, Ds in D.items():
-                            if nm not in live[s]:
-                                continue
-                            Dp = Ds[self.block(nm)]
-                            for t, cf in lst:
-                                IMG[bl] += cf * (ops[round(t + s, 12)][r] @ Dp)
+                gu = g[ui]
+                gkey = (gu.shape, gu.tobytes())
+                missing = sorted(sh for sh in need_set if (gkey, sh) not in conv_cache)
+                if missing:
+                    for sh, op in self._conv_left_by_shift(gu, missing).items():
+                        conv_cache[(gkey, sh)] = op
+                for r, sh, cf, nz, Dp_nz in entries:
+                    IMG[bl, nz] += cf * (conv_cache[(gkey, sh)][r] @ Dp_nz)
         if nX:
             for i, (nm, lag), cf in self.state_inputs:
                 if nm in excl:
                     continue
-                for s, Ds in D.items():
-                    Dp = Ds[self.block(nm)]
-                    if not Dp.any():
+                for s, ls in live.items():
+                    hit = ls.get(nm)
+                    if hit is None:
                         continue
-                    v = np.zeros((nX * N, ncol)); v[i::nX] = cf * Dp
-                    IMG[:nX * N] += self.prop_shifted(lag + s) @ v
+                    nz, Dp_nz = hit
+                    v = np.zeros((nX * N, nz.size)); v[i::nX] = cf * Dp_nz
+                    IMG[:nX * N, nz] += self.prop_shifted(lag + s) @ v
         return D, IMG
 
     def _state_inputs_operator(self, excl: frozenset) -> np.ndarray:
@@ -839,8 +864,9 @@ class Compiled(CompiledBase):
             if self.exact:
                 if regular:
                     self._exact_control_rows(MU, rows_here, a, ui, g, excl)
-                for r in range(len(a.signals)):
-                    self._add_point_columns(B, bl, self.row_terms(a.name, r, excl)[1], g[ui, r], impulse_controls)
+                if B is not None:
+                    for r in range(len(a.signals)):
+                        self._add_point_columns(B, bl, self.row_terms(a.name, r, excl)[1], g[ui, r], impulse_controls)
                 continue
             Cs = self.grid.conv_ops_left(g[ui].T) if regular else None       # the rows' maps at once
             for r in range(len(a.signals)):
@@ -852,7 +878,8 @@ class Compiled(CompiledBase):
                         MU[rows_here, self.block(nm)] += C @ op
                 else:
                     deltas = self.row_deltas(a.name, r, excl)
-                self._add_point_columns(B, bl, deltas, gur, impulse_controls)
+                if B is not None:
+                    self._add_point_columns(B, bl, deltas, gur, impulse_controls)
         return MU
 
     def _woodbury_cheaper(self, m: int, r: int, nf: int, nex: int, ncol: int) -> bool:
@@ -902,10 +929,37 @@ class Compiled(CompiledBase):
             B += IMG
             GB = GB + (IMG[:nxs] if lu is None else _lu_solve(lu, IMG[:nxs]))
         corb, cols, csl, fcols, perms, cperms = st["corb"], st["cols"], st["csl"], st["fcols"], st["perms"], st["cperms"]
-        # representative rows of the reduced operator (states eliminated): R = MUU + MUX W
+        # representative rows of the reduced operator and the Fourier mode factorisations depend on `maps` alone
+        # (not on `excluded` or `impulse_controls`), so cache them for the last maps (hit whenever closed_loop and
+        # _spikes_x run at the same iterate).  Modes k = 0 and (for even m) k = m/2 are purely real: factorise and
+        # solve them in float64 instead of complex128.
         rep_controls = [o[0] for o in corb] + [u for u in self.model.control_names if all(u not in o for o in corb)]
-        MU_rep = self._control_rows(maps, rep_controls, frozenset(), impulse_controls, np.zeros((n, ncol)))
-        R_rep = MU_rep[:, nxs:] if wzero else MU_rep[:, nxs:] + MU_rep[:, :nxs] @ W       # (n_rep N, nU N)
+        r = len(corb); nf = fcols.size; kmax = m // 2
+        idx = np.array([[cols[j][sh] for sh in range(m)] for j in range(r)])            # (r, m, N)
+        sq = np.sqrt(m)
+        mkey = tuple((k, v.shape, v.tobytes()) for k, v in sorted(maps.items()))
+        sym_hit = self.__dict__.get("_sym_cache")
+        if sym_hit is not None and sym_hit[0] == mkey:
+            R_rep, MUX_rep, blocks, is_real = sym_hit[1]
+        else:
+            MU_rep = self._control_rows(maps, rep_controls, frozenset(), (), None)
+            R_rep = MU_rep[:, nxs:] if wzero else MU_rep[:, nxs:] + MU_rep[:, :nxs] @ W       # (n_rep N, nU N)
+            MUX_rep = MU_rep[:, :nxs]
+            Rj = R_rep[:r * N][:, idx.reshape(-1)].reshape(r * N, r, m, N)                     # [(i, a), j, d, b]
+            Rf = np.conj(np.fft.rfft(Rj, axis=2))                                              # sum_d omega^{dk} R[., j, d, .]
+            blocks = []
+            is_real = []
+            for k in range(kmax + 1):
+                real_k = (k == 0) or (m % 2 == 0 and k == kmax)
+                Ak = Rf[:, :, k, :].real.reshape(r * N, r * N) if real_k else Rf[:, :, k, :].reshape(r * N, r * N)
+                if k == 0 and nf:
+                    Ak = np.block([[Ak, sq * R_rep[:r * N][:, fcols]],
+                                   [sq * R_rep[r * N:][:, idx[:, 0].reshape(-1)], R_rep[r * N:][:, fcols]]])
+                Ak = -Ak
+                Ak[np.arange(Ak.shape[0]), np.arange(Ak.shape[0])] += 1.0
+                blocks.append(lu_factor(Ak, overwrite_a=True, check_finite=False))
+                is_real.append(real_k)
+            self._sym_cache = (mkey, (R_rep, MUX_rep, blocks, is_real))
         # every control's instantaneous entries (with the excluded agent's controls as impulses, which is
         # how the others' reactions to its impulse enter): cheap, no regular part
         all_controls = self.model.control_names
@@ -913,8 +967,7 @@ class Compiled(CompiledBase):
         self._control_rows(maps, all_controls, excl, impulse_controls, B, regular=False)
         # right-hand side rows: the representative's state rows applied to the states shifted by s, through the states it
         # reads only (its rows' nonzero columns: its own and its neighbours' states), every shift in one product
-        rhs = B[nxs:].copy(); MUX_rep = MU_rep[:, :nxs]
-        r = len(corb); nf = fcols.size
+        rhs = B[nxs:].copy()
         nzc = np.where(MUX_rep.any(axis=0))[0]
         if nzc.size:
             Pm = np.stack(perms)[:, nzc]                                        # (m, |nzc|): the read states at every shift
@@ -924,24 +977,6 @@ class Compiled(CompiledBase):
                     rhs[csl[j][sh]] += T[sh]
             if nf:
                 rhs[fcols] += MUX_rep[r * N:][:, nzc] @ GB[nzc]
-        # the orbits' rows gathered member by member: idx[j, sh] the nodes of orbit j's member sh in the control block
-        idx = np.array([[cols[j][sh] for sh in range(m)] for j in range(r)])            # (r, m, N)
-        sq = np.sqrt(m)
-        # mode blocks: the operator is block circulant over the cycle, so the discrete Fourier transform over the members
-        # block-diagonalises it; modes k and m - k are complex conjugates (the operator and the right-hand sides are real),
-        # so only k <= m/2 is factorised and solved (rfft / irfft over the member axis)
-        kmax = m // 2
-        Rj = R_rep[:r * N][:, idx.reshape(-1)].reshape(r * N, r, m, N)                   # [(i, a), j, d, b]
-        Rf = np.conj(np.fft.rfft(Rj, axis=2))                                           # sum_d omega^{dk} R[., j, d, .]
-        blocks = []
-        for k in range(kmax + 1):
-            Ak = Rf[:, :, k, :].reshape(r * N, r * N)
-            if k == 0 and nf:
-                Ak = np.block([[Ak, sq * R_rep[:r * N][:, fcols]],
-                               [sq * R_rep[r * N:][:, idx[:, 0].reshape(-1)], R_rep[r * N:][:, fcols]]])
-            Ak = -Ak
-            Ak[np.arange(Ak.shape[0]), np.arange(Ak.shape[0])] += 1.0
-            blocks.append(lu_factor(Ak, overwrite_a=True, check_finite=False))
 
         def solve_sym(rhs_u):
             """(I - R) Z_U = rhs_u for the symmetric operator, by modes k <= m/2 and their conjugates."""
@@ -951,12 +986,12 @@ class Compiled(CompiledBase):
             Zf = np.empty_like(Xf)
             fixed_out = None
             for k in range(kmax + 1):
-                bk = Xf[:, k].reshape(r * N, nc)
+                bk = Xf[:, k].real.reshape(r * N, nc) if is_real[k] else Xf[:, k].reshape(r * N, nc)
                 if k == 0 and nf:
-                    bk = np.concatenate([bk, rhs_u[fcols].astype(complex)])
+                    bk = np.concatenate([bk, rhs_u[fcols]])
                 zk = _lu_solve(blocks[k], bk)
                 if k == 0 and nf:
-                    fixed_out = zk[r * N:].real
+                    fixed_out = zk[r * N:]
                     zk = zk[:r * N]
                 Zf[:, k] = zk.reshape(r, N, nc)
             out = np.zeros_like(rhs_u)
@@ -982,11 +1017,12 @@ class Compiled(CompiledBase):
                 Ef[j, :, np.arange(N), i * N + np.arange(N)] = (omega ** (-sh * np.arange(kmax + 1)))[None, :] / sq
             Zf = np.empty_like(Ef)
             for k in range(kmax + 1):
-                bk = Ef[:, k].reshape(r * N, rows0.size)
+                bk = Ef[:, k].real.reshape(r * N, rows0.size) if is_real[k] else Ef[:, k].reshape(r * N, rows0.size)
                 if k == 0 and nf:
-                    bk = np.concatenate([bk, np.zeros((nf, rows0.size), dtype=complex)])
-                    Zf[:, k] = _lu_solve(blocks[k], bk)[:r * N].reshape(r, N, rows0.size)
-                    fixed_e = _lu_solve(blocks[k], bk)[r * N:].real
+                    bk = np.concatenate([bk, np.zeros((nf, rows0.size))])
+                    zk = _lu_solve(blocks[k], bk)
+                    Zf[:, k] = zk[:r * N].reshape(r, N, rows0.size)
+                    fixed_e = zk[r * N:]
                 else:
                     Zf[:, k] = _lu_solve(blocks[k], bk).reshape(r, N, rows0.size)
             Ye = np.zeros((nU * N, rows0.size))
@@ -1655,7 +1691,7 @@ class StationarySolver(MonitoredDeviations, EngineBase):
         th = float(agent.risk_aversion) * self._risk_scale
         if th:
             from .stationary_risk import StationaryTilt
-            tl = StationaryTilt(self, agent, maps, th)
+            tl = StationaryTilt(self, agent, maps, th, passive=(ytil, yinst), Foff=Fu)
             shift = tl.shift()
             self._risk_info[agent.name] = {"richardson_gap": tl.richardson_gap, "gmres_residual": max(r for (_, r) in tl.gmres)}
         gamma = self._foc_gamma(agent, ytil, yinst, Zpass, Resp0, Fu, shift, Gk, Gpre).reshape(nU, nR, N)
@@ -1803,12 +1839,16 @@ class StationarySolver(MonitoredDeviations, EngineBase):
         """_row_operator_parts on the exact path: the convolution of the map with every class of the row."""
         c = self.c; N, nW = c.N, c.nW; nR = len(rows)
         Gk = np.zeros((nW, N, nR * N))
-        for t in sorted({t for y in rows for t in y}):
+        for ti, t in enumerate(sorted({t for y in rows for t in y})):
             pairs = [(r, int(k)) for r in range(nR) if t in rows[r] for k in np.where(rows[r][t][:, :nW].any(axis=0))[0]]
             if pairs:
                 ops = c.grid.conv_ops_shifted(np.stack([rows[r][t][:, k] for r, k in pairs], axis=1), t)
-                for i, (r, k) in enumerate(pairs):
-                    Gk[k, :, r * N:(r + 1) * N] += ops[i]
+                if ti == 0:
+                    for i, (r, k) in enumerate(pairs):
+                        Gk[k, :, r * N:(r + 1) * N] = ops[i]
+                else:
+                    for i, (r, k) in enumerate(pairs):
+                        Gk[k, :, r * N:(r + 1) * N] += ops[i]
         pre = {}
         for r in range(nR):
             for (k, age, w) in inst[r]:
@@ -1938,6 +1978,8 @@ class StationarySolver(MonitoredDeviations, EngineBase):
         nodes no older than the action).  Gk and Gpre as _foc_system's; lazy=True returns (assemble, bvec, matvec) as
         _foc_system does (the Krylov solve on a frozen factorisation, _foc_gamma)."""
         c = self.c; g = c.grid; N = c.N; nR, nU = len(rows), len(Fu); nW = c.nW
+        if len(c.model.ties) == 1 and len(c.model.ties[0]) == len(c.model.agents):
+            c.__dict__.pop("_sym_cache", None)                                  # already hit by _spikes_x; free before FOC peak
         sup = np.stack([np.any([y[t][:, :nW].any(axis=0) for t in y], axis=0) for y in rows]) if rows else np.zeros((0, nW), dtype=bool)
         Rn = np.where(sup.any(axis=1))[0]; Kn = np.where(sup.any(axis=0))[0]
         nRn, nKn = len(Rn), len(Kn)
@@ -1957,13 +1999,17 @@ class StationarySolver(MonitoredDeviations, EngineBase):
         H, ent_h, chunks = {}, {}, {}
         for cls in classes:
             Hs = np.zeros((nRn, N, nKn, N))
-            for t in row_classes:
+            for ti, t in enumerate(row_classes):
                 pairs = pairs_t[t]
                 if not pairs:
                     continue
                 Hc = g.corr_ops_shifted(np.stack([rows[Rn[ri]][t][:, k] for ri, k in pairs], axis=1), 0.0, t, cls)   # (pair, b, j)
-                for i, (ri, k) in enumerate(pairs):
-                    Hs[ri, :, kpos[k], :] += Hc[i]
+                if ti == 0:
+                    for i, (ri, k) in enumerate(pairs):
+                        Hs[ri, :, kpos[k], :] = Hc[i]
+                else:
+                    for i, (ri, k) in enumerate(pairs):
+                        Hs[ri, :, kpos[k], :] += Hc[i]
                 del Hc
             # per chunk of the rows' map nodes, the first FOC node it reads (a correlation reads later nodes, a class
             # reaching back by its shift a little earlier): the product skips the columns before it
@@ -2012,10 +2058,11 @@ class StationarySolver(MonitoredDeviations, EngineBase):
                     E: Dict[tuple, np.ndarray] = {}
                     for cls in Fu[ui]:
                         FRc = FR[(ui, vi, cls)]                                              # (N, N)
-                        for lo, hi, j0 in chunks[cls]:
-                            if j0 < N:
-                                Hb = H[cls][:, lo:hi, :, j0:]                                   # (nRn, hi-lo, nKn, N-j0)
-                                P[:, lo:hi] += (Hb.reshape(-1, N - j0) @ FRc[j0:]).reshape(nRn, hi - lo, nKn, N).transpose(0, 1, 3, 2)
+                        if nKn:
+                            Hc = H[cls]
+                            for lo, hi, j0 in chunks[cls]:
+                                if j0 < N:
+                                    P[:, lo:hi] += (Hc[:, lo:hi, :, j0:].reshape(-1, N - j0) @ FRc[j0:]).reshape(nRn, hi - lo, nKn, N).transpose(0, 1, 3, 2)
                         for (r, k, Sh, w) in ent_h[cls]:
                             X = w * (Sh @ FRc)
                             E[(r, k)] = E[(r, k)] + X if (r, k) in E else X
@@ -2031,20 +2078,32 @@ class StationarySolver(MonitoredDeviations, EngineBase):
             return Amat
         if not lazy:
             return assemble(), bvec
-        nWk = Gk.shape[0]
-        Gflat = Gk.reshape(-1, nR * N)
+        # Active channels only (Kn first, then any extra instantaneous channels): C is (nU, nKa, N) C-contiguous,
+        # so phi_T = sum_v C[v] @ FR.T is directly (nKa, N) C-contiguous with zero transpose in project.
+        inst_k = sorted({k for cls in classes for (_, k, _, _) in ent_h[cls]} - set(Kn.tolist()))
+        Ka = list(Kn.tolist()) + inst_k
+        nKa = len(Ka)
+        apos = {k: i for i, k in enumerate(Ka)}
+        Gact = np.ascontiguousarray(Gk[Ka].reshape(nKa * N, nR * N)) if nKa else None
+        H2 = {cls: H[cls].reshape(nRn * N, nKn * N) for cls in classes} if nKn else {}
+        ent_ha = {cls: [(r, apos[k], Sh, w) for (r, k, Sh, w) in ent_h[cls]] for cls in classes}
 
         def matvec(gamma):
-            """Amat @ gamma without Amat: the action kernels of gamma (every channel at once), their FOC kernels per class,
-            and those kernels' projections."""
-            C = (Gflat @ gamma.reshape(nU, nR * N).T).reshape(nWk, N, nU)        # (k, node, v)
+            """Amat @ gamma without Amat: the action kernels of gamma (active channels only), their FOC kernels per
+            class in (channel, node) layout, and those kernels' projections."""
             out = np.zeros(nG); O3 = out.reshape(nU, nR, N)
+            if not nKa:
+                return out
+            C = (gamma.reshape(nU, nR * N) @ Gact.T).reshape(nU, nKa, N)
             for ui in range(nU):
                 for cls in Fu[ui]:
-                    phi = FR[(ui, 0, cls)] @ C[:, :, 0].T
+                    phi_T = C[0] @ FR[(ui, 0, cls)].T
                     for vi in range(1, nU):
-                        phi += FR[(ui, vi, cls)] @ C[:, :, vi].T
-                    project(cls, phi, O3[ui])
+                        phi_T += C[vi] @ FR[(ui, vi, cls)].T
+                    if nKn:
+                        O3[ui, Rn] += (H2[cls] @ phi_T[:nKn].reshape(-1)).reshape(nRn, N)
+                    for (r, ak, Sh, w) in ent_ha[cls]:
+                        O3[ui, r] += w * (Sh @ phi_T[ak])
             return out
         return assemble, bvec, matvec
 
@@ -2404,8 +2463,11 @@ class StationarySolver(MonitoredDeviations, EngineBase):
             np.copyto(Gram[i0:i1, i0:i1], Gram[i0:i1, i0:i1].T, where=_strict_lower(i1 - i0))
         if not keep.all():
             Gram = Gram[np.ix_(keep, keep)]
-        Gram.flat[::Gram.shape[0] + 1] += self.settings.stationary_map_ridge * np.trace(Gram) / Gram.shape[0]   # the ridge
         g = np.zeros((nU, nR * N))
+        tr = float(np.trace(Gram))
+        if Gram.shape[0] == 0 or not (tr > 0.0):
+            return g.reshape(nU, nR, N)
+        Gram.flat[::Gram.shape[0] + 1] += self.settings.stationary_map_ridge * tr / Gram.shape[0]   # the ridge
         if reuse:
             try:
                 cf = sla.cho_factor(Gram.T, overwrite_a=True, check_finite=False)       # symmetric: F-ordered in place

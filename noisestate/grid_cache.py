@@ -99,4 +99,5 @@ triangle_grid = _GridCache(_triangle_grid)
 
 
 def clear():
-    age_grid.cache_clear(); triangle_grid.cache_clear()
+    from .triangle import clear_scratch
+    age_grid.cache_clear(); triangle_grid.cache_clear(); clear_scratch()

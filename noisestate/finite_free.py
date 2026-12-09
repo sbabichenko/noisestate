@@ -162,12 +162,20 @@ class FocSystem:
         Gk = self.rowops.dense(scratch="foc_rows"); H = self.projops.dense(scratch="foc_proj")
         Resp = [self.resp.dense(vi, scratch=f"foc_resp{vi}") for vi in range(nU)]
         Amat = self._tilt_matrix() if (with_tilt and self.tilt is not None) else np.zeros((nG, nG))
-        for ui in range(nU):
-            Fu = self.foc.dense(ui, scratch="foc_foc")
-            rows_u = slice(ui * nR * Nm, (ui + 1) * nR * Nm)
-            for vi in range(nU):
-                FR = Fu @ Resp[vi]
-                Amat[rows_u, vi * nR * Nm:(vi + 1) * nR * Nm] += sum(H[:, k * N:(k + 1) * N] @ (FR @ Gk[k]) for k in range(ncol))
+        nz = [k for k in range(ncol) if np.any(Gk[k]) and np.any(H[:, k * N:(k + 1) * N])]
+        if nz:
+            n_nz = len(nz)
+            H_nz = (H if n_nz == ncol else
+                    np.concatenate([H[:, k * N:(k + 1) * N] for k in nz], axis=1))
+            G_nz = Gk if n_nz == ncol else Gk[nz]
+            blk = nR * Nm
+            for ui in range(nU):
+                Fu = self.foc.dense(ui, scratch="foc_foc")
+                rows_u = slice(ui * blk, (ui + 1) * blk)
+                for vi in range(nU):
+                    FR = Fu @ Resp[vi]
+                    FG = np.matmul(FR, G_nz).reshape(n_nz * N, blk)
+                    Amat[rows_u, vi * blk:(vi + 1) * blk] += H_nz @ FG
         if self.mu:
             Amat += self.mu * self._prox_apply(np.eye(nG).reshape(nU, nR, Nm, nG))
         if self.kept.size == nG:                        # every unknown kept: no copy of Amat
@@ -424,9 +432,21 @@ class FocSystem:
         if self.solver.foc_free:
             cache[self.agent.name] = (blocks, hit[1], self.iterations) if reuse else (blocks, self.iterations, self.iterations)
         resid = rnorm / bn
-        atol /= 10.0 * bn                               # the check below: 10 times the tolerance, relative to b
+        atol_rel = atol / (10.0 * bn)                   # the check below: 10 times the tolerance, relative to b
+        if not resid <= 10 * max(tol, atol_rel) and self.solver.foc_free and reuse:
+            # Stale cached preconditioner failed to converge: rebuild fresh preconditioner and retry once.
+            cache.pop(self.agent.name, None)
+            blocks = self.preconditioner()
+            x = np.zeros(n) if xs is None else xs.copy()
+            r = b.copy() if xs is None else b - self.matvec(x)
+            if self.tilt is not None:
+                x, rnorm, self.iterations = _gmres_left(self.matvec, prec, b, x, r, atol, restart, maxiter, max_steps=maxiter)
+            else:
+                x, rnorm, self.iterations = _gmres_left(self.matvec, prec, b, x, r, atol, restart, -(-maxiter // restart))
+            cache[self.agent.name] = (blocks, self.iterations, self.iterations)
+            resid = rnorm / bn
         self.residual = resid
-        if not resid <= 10 * max(tol, atol):
+        if not resid <= 10 * max(tol, atol_rel):
             raise ValueError(singular_system_message(self.agent.name) +
                              f" (GMRES did not converge: relative residual {resid:.1e} after {self.iterations} iterations)")
         return self.expand(x).reshape(self.nU, self.nR, self.Nm), self.iterations

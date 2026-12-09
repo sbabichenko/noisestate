@@ -437,7 +437,7 @@ class SpectralCompiled(TimeLineOps, ClosedLoopSources, CompiledBase):
         from scipy.linalg import expm
         A = self.A
         lam, V = np.linalg.eig(A)
-        if np.linalg.cond(V) < 1e8:
+        if np.linalg.cond(V) < 1e4:
             W = np.linalg.inv(V)
             return np.einsum("im,km,mj->kij", V, np.exp(np.outer(ds, lam)), W).real
         uniq, inv = np.unique(np.round(ds, 12), return_inverse=True)

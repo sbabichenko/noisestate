@@ -210,6 +210,80 @@ class RiskGeometry:
         self.Btm = Btm                                                              # (n1 P, Nt): time nodes -> one-time nodes
         self.wg_plain = wg                                                          # Gauss weights without the discount
         self.diag = np.asarray(c.diag)
+        self._psi_blocks_cache = None
+        self._phi_cache: Dict[str, np.ndarray] = {}
+        self._seed_geo_cache: Dict[tuple, tuple] = {}
+
+    def _psi_blocks(self):
+        """Per one-time node u: (point slice/indices, nonzero column indices of BPsi, weighted BPsi block (cnt, ncols)),
+        built once so Tilt.__init__ contracts Zq into Tpsi with dense BLAS products instead of sparse diags."""
+        if self._psi_blocks_cache is None:
+            S = self.SPsi.tocsr()
+            B = self.BPsi.tocsr()
+            blocks = []
+            for u in range(len(self.x1)):
+                p0, p1 = int(S.indptr[u]), int(S.indptr[u + 1])
+                if p0 == p1:
+                    blocks.append((slice(0, 0), np.zeros(0, dtype=int), np.zeros((0, 0))))
+                    continue
+                pts = S.indices[p0:p1]
+                w = S.data[p0:p1]
+                # iq is built in ascending order, so pts is a contiguous range slice(a, b)
+                sl = slice(int(pts[0]), int(pts[-1]) + 1) if (pts[-1] - pts[0] + 1 == pts.size and np.all(np.diff(pts) == 1)) else pts
+                Bu = B[sl]
+                cols = np.unique(Bu.indices)
+                wb = np.ascontiguousarray(Bu[:, cols].toarray() * w[:, None])
+                blocks.append((sl, cols, wb))
+            self._psi_blocks_cache = blocks
+        return self._psi_blocks_cache
+
+    def contract_psi(self, Zq: np.ndarray) -> np.ndarray:
+        """(n1 P, nW, m, n1 P): entry [u, k, j, :] = (SPsi @ diags(Zq[:, j, k]) @ BPsi)[u, :] for all (j, k) at once."""
+        n1P = len(self.x1)
+        m, nW = Zq.shape[1], Zq.shape[2]
+        Zf = Zq.reshape(Zq.shape[0], m * nW)
+        out = np.zeros((n1P, nW, m, n1P))
+        for u, (pts, cols, wb) in enumerate(self._psi_blocks()):
+            if cols.size:
+                out[u, :, :, cols] = (wb.T @ Zf[pts]).reshape(cols.size, m, nW).transpose(0, 2, 1)
+        return out
+
+    def phi_at_cached(self, key: str, v: np.ndarray) -> np.ndarray:
+        """(len(v), nW, nVb): _phi_at(v) cached on the geometry (map-independent)."""
+        hit = self._phi_cache.get(key)
+        if hit is None:
+            nW = self.nW
+            Bv = self.basis(v)
+            out = np.zeros((v.size, nW, self.P, self.nb, nW))
+            for k in range(nW):
+                out[:, k, :, :, k] = Bv
+            hit = self._phi_cache[key] = out.reshape(v.size, nW, -1)
+        return hit
+
+    def seed_path_geo(self, tag: str, path, need_phi: bool):
+        """Cached per-path barycentric reads, row index groups and optional basis values for Tilt.seed_operator."""
+        key = (tag, bool(need_phi))
+        hit = self._seed_geo_cache.get(key)
+        if hit is None:
+            r = path.r
+            rows = self.node_row[path.rows]
+            base = self._seed_geo_cache.get((tag, False))
+            if base is None:
+                B = self._bary(r, np.clip(self.g.panel_of(r), 0, self.P - 1)).toarray()
+                groups = []
+                for ri in np.unique(rows):
+                    sel = np.flatnonzero(rows == ri)
+                    if sel.size and sel[-1] - sel[0] + 1 == sel.size:
+                        sel = slice(int(sel[0]), int(sel[-1]) + 1)
+                    groups.append((int(ri), sel))
+                wq = path.w * np.exp(-self.rho * r)
+                base = self._seed_geo_cache[(tag, False)] = (B, groups, wq, None)
+            if need_phi:
+                Ph = self.phi_at_cached(f"seed_{tag}", r)
+                hit = self._seed_geo_cache[key] = (base[0], base[1], base[2], Ph)
+            else:
+                hit = base
+        return hit
 
     def _row_nodes(self, B, rows, w):
         """(n_rows P n1, npts) CSR: entry (r, n; i) = w_i B[i, n] for the points i of row r."""
@@ -314,12 +388,11 @@ class Tilt:
         self.Ldelta = [None] * len(agent.controls)
         if integ:
             xatoms, self.Lx = integ[0], np.asarray(integ[1], dtype=float)
+            self._xatoms = xatoms
             self.mx = len(xatoms)
             Zr = Zprof.reshape(nP, N, c.ncol)
             zxfull = np.stack([c.atom_sparse(at) @ Zr[c.index[at[0]]] for at in xatoms])       # (mx, N, ncol)
             self.zx = zx = np.ascontiguousarray(zxfull[:, :, :nW])
-            self.R_x = None if R is None else [np.stack([c.atom_sparse(at) @ R[c.block(at[0]), ui] for at in xatoms])
-                                               for ui in range(len(agent.controls))]           # (mx, N) per control
             Zxpts = geo.IE @ zx.transpose(1, 0, 2).reshape(N, -1)
             Ex = (geo.BE @ Zxpts).reshape(len(geo.x1), P, geo.nb, self.mx, nW).transpose(0, 3, 1, 2, 4).reshape(len(geo.x1), self.mx, -1)
             if n0:
@@ -359,8 +432,11 @@ class Tilt:
             # <phi_a, K_x phi_b> = int e^{-rho v} [Ex_a(v)' L phi_b(v) + Ex_b(v)' L phi_a(v)] dv (phi_b = 0 on the initial shocks)
             nVt = E.shape[2]
             Exg = (geo.Bg @ self.Ex.reshape(len(geo.x1), -1)).reshape(geo.tg.size, self.mx, nVt)
-            Phg = np.zeros((geo.tg.size, nW, nVt))
-            Phg[:, :, :self.nVb] = self._phi_at(geo.tg)
+            Phg = geo.phi_at_cached("tg", geo.tg)
+            if nVt != self.nVb:
+                Phg_full = np.zeros((geo.tg.size, nW, nVt))
+                Phg_full[:, :, :self.nVb] = Phg
+                Phg = Phg_full
             X = np.einsum("q,qja,jk,qkb->ab", geo.wg, Exg, self.Lx, Phg, optimize=True)
             KG += X + X.T
         KG = 0.5 * (KG + KG.T)
@@ -370,12 +446,12 @@ class Tilt:
         self.lam, self.eigvec = lam, V
         self.lam_max = float(lam[-1]) if lam.size else 0.0
         self.clipped = False
-        if th * self.lam_max >= 1.0:
+        if th * self.lam_max >= 1.0 or (clip and th * self.lam_max >= 1.0 - 1e-6):
             if not clip:
                 raise RiskBreakdown(agent.name, th, self.lam_max)
-            # an iterate of the fixed point beyond the breakdown (the zero start is the uncontrolled world): its best
-            # response is taken at theta_eff = CLIP / lambda_max, which an equilibrium never uses (the solve checks
-            # the equilibrium's own spectrum at the end and raises there)
+            # an iterate of the fixed point beyond (or within 1e-6 of) the breakdown (the zero start is the uncontrolled
+            # world): its best response is taken at theta_eff = CLIP / lambda_max, which an equilibrium never uses
+            # (the solve checks the equilibrium's own spectrum at the end and raises there)
             self.theta = th = CLIP / self.lam_max
             self.clipped = True
         self.Sg = (V / (1.0 - th * lam)[None, :]) @ V.T                        # (I - theta K_G)^-1
@@ -386,12 +462,7 @@ class Tilt:
         # points first, T[u, k, j, n] = sum_i SPsi[u, i] zeta_j(tau_i, u)_k BPsi[i, n] (small), never (Q E) at the points
         QE = np.einsum("jl,ila->ija", self.Qf, E[:, :m])                          # (n1 P, m, nV)
         Zq = (geo.IPsi @ zf.transpose(1, 0, 2).reshape(N, -1)).reshape(-1, m, nW)
-        from scipy.sparse import diags
-        n1P = len(geo.x1)
-        Tpsi = np.empty((n1P, nW, m, n1P))
-        for j in range(m):
-            for k in range(nW):
-                Tpsi[:, k, j, :] = (geo.SPsi @ diags(Zq[:, j, k]) @ geo.BPsi).toarray()
+        Tpsi = geo.contract_psi(Zq)
         Psi = np.einsum("ukjn,nja->uka", Tpsi, QE, optimize=True)
         self.Tpsi = Tpsi                                                           # K's flow part on a function of time (linear_part)
         if self.mt:
@@ -402,13 +473,14 @@ class Tilt:
         if self.mx:
             # (K_x phi_b)(u) = int_u^T zeta_x(tau, u)' e^{-rho tau} L phi_b(tau) dtau + e^{-rho u} L' Ex_b(u)
             nVt = E.shape[2]
-            LPh = np.zeros((n1P, self.mx, nVt))
-            LPh[:, :, :self.nVb] = np.einsum("jk,nka->nja", self.Lx, self._phi_at(geo.x1))
+            LPh_base = np.einsum("jk,nka->nja", self.Lx, geo.phi_at_cached("x1", geo.x1))
+            if nVt != self.nVb:
+                LPh = np.zeros((len(geo.x1), self.mx, nVt))
+                LPh[:, :, :self.nVb] = LPh_base
+            else:
+                LPh = LPh_base
             Zqx = (geo.IPsi @ self.zx.transpose(1, 0, 2).reshape(N, -1)).reshape(-1, self.mx, nW)
-            Tx = np.empty((n1P, nW, self.mx, n1P))
-            for j in range(self.mx):
-                for k in range(nW):
-                    Tx[:, k, j, :] = (geo.SPsi @ diags(Zqx[:, j, k]) @ geo.BPsi).toarray()
+            Tx = geo.contract_psi(Zqx)
             Psi = Psi + np.einsum("ukjn,nja->uka", Tx, LPh, optimize=True)
             Psi = Psi + np.exp(-geo.rho * geo.x1)[:, None, None] * np.einsum("jk,uja->uka", self.Lx, self.Ex)
         self.Psi = Psi
@@ -437,17 +509,22 @@ class Tilt:
             if lc.rows is not None:
                 cI = lc.read_unknown(zxa) * (lc.w * np.exp(-geo.rho * lc.r))[:, None]
                 self.cont_Itx = np.ascontiguousarray(cI.reshape(-1, self.mx, nW).transpose(0, 2, 1))
-            # the FOC kernel's world-independent future part: a spike at s moves z_x at t by R_x(t, s), which loads on dW(t):
-            # f_s(t) gains e^{-rho (t - s)} L' R_x(t, s) (it enters the right-hand side once, delta_const)
-            g0 = geo.g
-            self.fUc = None if self.R_x is None else [np.exp(-geo.rho * (g0.t - g0.s))[:, None] * (Rx.T @ self.Lx) for Rx in self.R_x]
         if self.mt:
             self.zT_at = (geo.IZT @ zT.transpose(1, 0, 2).reshape(N, -1)).reshape(N, self.mt, nW) * np.exp(-geo.rho * geo.T)
-        # the spike responses of the continuation (the envelope), per control: read at (r, r - s_k) with the weight
-        # e^{-rho (r - s_k)}, and at (T, T - s_k) for the terminal atoms
+        self._core_cache = {}
+        self._init_responses(foc, R)
+
+    def _init_responses(self, foc, R: Optional[np.ndarray]) -> None:
+        """The parts of Tilt that depend on the agent's spike responses R and FocOps (not on the profile world Zprof)."""
+        geo = self.geo; c = self.c; g = geo.g; lc = geo.lp_cont
+        self.foc = foc
+        self._seed_cache = {}
+        if self.mx:
+            self.R_x = None if R is None else [np.stack([c.atom_sparse(at) @ R[c.block(at[0]), ui] for at in self._xatoms])
+                                               for ui in range(len(self.agent.controls))]
+            self.fUc = None if self.R_x is None else [np.exp(-geo.rho * (g.t - g.s))[:, None] * (Rx.T @ self.Lx) for Rx in self.R_x]
         self.per_control = []
-        g = geo.g
-        for ui in range(len(agent.controls)):
+        for ui in range(len(self.agent.controls)):
             j0, cont, lags = foc.per_control[ui]
             item = {"lags": lags}
             if cont is not None and lc.rows is not None:
@@ -461,6 +538,14 @@ class Tilt:
                 item["jts"] = jts
                 item["RT"] = RT * np.exp(-geo.rho * (geo.T - g.s))[:, None]
             self.per_control.append(item)
+
+    def for_responses(self, foc, R: Optional[np.ndarray]) -> "Tilt":
+        """A Tilt for the same profile world Zprof and theta with updated FocOps and spike responses R (reused across
+        monitoring rounds on one profile, where K, its spectrum and Psi do not change)."""
+        out = object.__new__(Tilt)
+        out.__dict__.update(self.__dict__)
+        out._init_responses(foc, R)
+        return out
 
     def _phi_at(self, v: np.ndarray) -> np.ndarray:
         """(len(v), nW, nVb): the paths' basis functions (phi_{p d} on channel k, index (p, d, k)) at the times v."""
@@ -524,45 +609,56 @@ class Tilt:
         out = np.zeros((N, nP * N))
         integ = (getattr(c, "integrals", None) or {}).get(self.agent.name)
         xops = [(c.index[at[0]], c.atom_sparse(at)) for at in integ[0]] if (integ and self.mx) else []
-        for path, known_a, known_h in ((geo.lp_resp, AL, phi), (geo.lp_cont, AU, fU)):
+        for tag, path, known_a, known_h in (("resp", geo.lp_resp, AL, phi), ("cont", geo.lp_cont, AU, fU)):
             if path.rows is None:
                 continue
-            r = path.r; rows = geo.node_row[path.rows]
-            B = geo._bary(r, np.clip(geo.g.panel_of(r), 0, geo.P - 1)).toarray()       # (nq, n1 P)
+            B, groups, wq, Ph = geo.seed_path_geo(tag, path, bool(xops))
             a = path.read(known_a)[:, :m]
             if own is not None and path is geo.lp_cont:                                 # A (own delta_t)(tau) = zeta(tau, t) own
-                a += path.read(self.zf.transpose(1, 0, 2).reshape(N, -1)).reshape(-1, m, nW) @ own
-            for ri in np.unique(rows):                                                # + E(r) c_t, the rows' own c_t
-                sel = rows == ri
+                cc = self.__dict__.setdefault("_core_cache", {})
+                zf_cont = cc.get("zf_cont")
+                if zf_cont is None:
+                    zf_cont = cc["zf_cont"] = path.read(self.zf.transpose(1, 0, 2).reshape(N, -1)).reshape(-1, m, nW)
+                a += zf_cont @ own
+            for ri, sel in groups:                                                    # + E(r) c_t, the rows' own c_t
                 a[sel] += B[sel] @ EC[ri][:, :m]
-            wq = path.w * np.exp(-geo.rho * r)
             Qa = a @ self.Qf.T                                                        # (Q a)_j at the points (Q symmetric)
+            # Combine weights sharing the same (primary, operator) across flow atoms and integrals so each distinct
+            # (p, A) calls path.apply_weights only once per path.
+            grouped: Dict[tuple, list] = {}
+            def _accum(p_idx, A_op, col_w):
+                if not np.any(col_w):
+                    return
+                is_id = (A_op.nnz == N and np.all(A_op.data == 1.0)
+                         and np.array_equal(A_op.indices, np.arange(N)) and np.array_equal(A_op.indptr, np.arange(N + 1)))
+                key = (p_idx, None if is_id else id(A_op))
+                entry = grouped.get(key)
+                if entry is None:
+                    grouped[key] = [p_idx, None if is_id else A_op, col_w.copy()]
+                else:
+                    entry[2] += col_w
             for j in range(m):
-                if not np.any(Qa[:, j]):
-                    continue
-                p, A = foc.AO[j]
-                Tj = path.apply_weights(wq * Qa[:, j])                                # (N, N): R diag(d) I, I the seed's read
-                out[:, p * N:(p + 1) * N] += (A.T @ Tj.T).T
+                _accum(*foc.AO[j], Qa[:, j])
             if xops:
                 h = path.read(known_h)                                                # f_t at the points
-                Ph = self._phi_at(r)                                                  # (nq, nW, nVb)
-                for ri in np.unique(rows):
-                    sel = rows == ri
+                for ri, sel in groups:
                     h[sel] += Ph[sel] @ Cc[ri][:self.nVb]
                 Lh = h @ self.Lx.T                                                    # (nq, mx)
                 for j, (p, A) in enumerate(xops):
-                    if not np.any(Lh[:, j]):
-                        continue
-                    Tj = path.apply_weights(wq * Lh[:, j])
+                    _accum(p, A, Lh[:, j])
+            for p, A, col_w in grouped.values():
+                Tj = path.apply_weights(wq * col_w)                                   # (N, N): R diag(d) I, I the seed's read
+                if A is None:
+                    out[:, p * N:(p + 1) * N] += Tj
+                else:
                     out[:, p * N:(p + 1) * N] += (A.T @ Tj.T).T
         if xops and own is not None:
             # <own delta_t, e^{-rho u} L' x^seed(u, s)> = e^{-rho t} (L own) . x^seed(t, s), the seed's quantities at the node
-            from scipy.sparse import diags
             w = np.exp(-geo.rho * geo.g.t)
             for j, (p, A) in enumerate(xops):
                 cj = float(self.Lx[j] @ own)
                 if cj:
-                    out[:, p * N:(p + 1) * N] += (diags(cj * w) @ A).toarray()
+                    out[:, p * N:(p + 1) * N] += (cj * w)[:, None] * A.toarray()
         if mt:
             # e^{-rho T} a_t(T)' Q_T zeta^seed_T(T, s): a_t(T) at (T, T - t_k), the seed's at (T, T - s_k)
             aT = (geo.IRT @ AU[:, m:]) + Cc[geo.node_row] @ self.ET.T                 # (N, mt)
@@ -588,9 +684,8 @@ class Tilt:
             extra = self.fUc[ui] if (self.mx and self.fUc is not None) else None
             own = self.Ldelta[ui] if self.mx else None
             Z = np.asarray(Zw)[:, :, :nW, None]
-            AL, AU, Cc, phi, fU = self._delta(ui, Z, extra=extra, parts=True, own=own)
-            Dp = self._delta(ui, Z, extra=extra, own=own)[..., 0]                       # theta K S f_t on the past nodes
-            cache[ui] = (AL[..., 0], AU[..., 0], Cc[..., 0], phi[..., 0], fU[..., 0], own, Dp)
+            AL, AU, Cc, phi, fU, Dp = self._delta(ui, Z, extra=extra, parts=True, own=own)
+            cache[ui] = (AL[..., 0], AU[..., 0], Cc[..., 0], phi[..., 0], fU[..., 0], own, Dp[..., 0])
         return cache[ui][:6]
 
     def seed_constant(self, ui: int, Zw: np.ndarray, spread: Dict[str, float]) -> np.ndarray:
@@ -651,39 +746,45 @@ class Tilt:
             return (path.R @ (path.w[:, None, None] * _bmm(z, f)).reshape(-1, ma * B)).reshape(N, ma, B)
         # A f_t(tau): AL (tau <= t, at the node (t, tau)) and AU (tau >= t, at the node (tau, t)), (N, ma, B)
         AL = np.zeros((N, ma, B)); AU = np.zeros((N, ma, B))
+        ALx = None
         if lp.rows is not None:
-            AL += pair(lp, self.proj_J, lp.read_unknown(phi.reshape(N, -1)).reshape(-1, nW, B))
+            phi_u = lp.read_unknown(phi.reshape(N, -1), scratch=True).reshape(-1, nW, B)
+            AL += pair(lp, self.proj_J, phi_u)
+            if self.mx:
+                ALx = (lp.R @ (lp.w[:, None, None] * _bmm(self.proj_Jx, phi_u)).reshape(-1, self.mx * B)).reshape(N, self.mx, B)
             AU += pair(lp, self.proj_I, lp.read(phi.reshape(N, -1)).reshape(-1, nW, B))
         if lr.rows is not None:
-            AU += pair(lr, self.resp_J, lr.read_unknown(fU.reshape(N, -1)).reshape(-1, nW, B))
-        # K f_t at the nodes (t, u): int_u^T zeta(tau, u)' G A f_t(tau) dtau
+            AU += pair(lr, self.resp_J, lr.read_unknown(fU.reshape(N, -1), scratch=True).reshape(-1, nW, B))
+        # K f_t at the nodes (t, u): int_u^T zeta(tau, u)' G A f_t(tau) dtau (batched with K_x reads when mx > 0)
         Kf = np.zeros((N, nW, B))
+        mx = self.mx
         if lr.rows is not None:
             QAL = np.einsum("jl,nlb->njb", self.Qf, AL[:, :m])
-            J = lr.read(QAL.reshape(N, -1)).reshape(-1, m, B)
-            Kf += (lr.R @ _bmm(self.resp_It, J).reshape(-1, nW * B)).reshape(N, nW, B)
+            if mx:
+                Lphi = np.einsum("jk,nkb->njb", self.Lx, phi)
+                Jboth = lr.read(np.concatenate([QAL.reshape(N, m * B), Lphi.reshape(N, mx * B)], axis=1))
+                J = Jboth[:, :m * B].reshape(-1, m, B)
+                Jx = Jboth[:, m * B:].reshape(-1, mx, B)
+                Kf += (lr.R @ (_bmm(self.resp_It, J) + _bmm(self.resp_Itx, Jx)).reshape(-1, nW * B)).reshape(N, nW, B)
+            else:
+                J = lr.read(QAL.reshape(N, -1)).reshape(-1, m, B)
+                Kf += (lr.R @ _bmm(self.resp_It, J).reshape(-1, nW * B)).reshape(N, nW, B)
         if lc.rows is not None:
             QAU = np.einsum("jl,nlb->njb", self.Qf, AU[:, :m])
-            J = lc.read(QAU.reshape(N, -1)).reshape(-1, m, B)
-            Kf += (lc.R @ _bmm(self.cont_It, J).reshape(-1, nW * B)).reshape(N, nW, B)
+            if mx:
+                LfU = np.einsum("jk,nkb->njb", self.Lx, fU)
+                Jboth = lc.read(np.concatenate([QAU.reshape(N, m * B), LfU.reshape(N, mx * B)], axis=1))
+                J = Jboth[:, :m * B].reshape(-1, m, B)
+                Jx = Jboth[:, m * B:].reshape(-1, mx, B)
+                Kf += (lc.R @ (_bmm(self.cont_It, J) + _bmm(self.cont_Itx, Jx)).reshape(-1, nW * B)).reshape(N, nW, B)
+            else:
+                J = lc.read(QAU.reshape(N, -1)).reshape(-1, m, B)
+                Kf += (lc.R @ _bmm(self.cont_It, J).reshape(-1, nW * B)).reshape(N, nW, B)
         if mt:
             AT = (geo.IRT @ AU[:, m:].reshape(N, -1)).reshape(N, mt, B)            # A_T f_t(T) at t = t_k
             Kf += np.einsum("njk,jl,nlb->nkb", self.zT_at, self.QT, AT, optimize=True)
-        if self.mx:
-            # K_x f_t (u) = int_u^T zeta_x(tau, u)' e^{-rho tau} L f_t(tau) dtau + e^{-rho u} L' (A_x f_t)(u), at the nodes (t, u)
-            mx = self.mx
-            if lr.rows is not None:
-                Lphi = np.einsum("jk,nkb->njb", self.Lx, phi)
-                J = lr.read(Lphi.reshape(N, -1)).reshape(-1, mx, B)
-                Kf += (lr.R @ _bmm(self.resp_Itx, J).reshape(-1, nW * B)).reshape(N, nW, B)
-            if lc.rows is not None:
-                LfU = np.einsum("jk,nkb->njb", self.Lx, fU)
-                J = lc.read(LfU.reshape(N, -1)).reshape(-1, mx, B)
-                Kf += (lc.R @ _bmm(self.cont_Itx, J).reshape(-1, nW * B)).reshape(N, nW, B)
-            if lp.rows is not None:
-                ALx = (lp.R @ (lp.w[:, None, None] * _bmm(self.proj_Jx, lp.read_unknown(phi.reshape(N, -1)).reshape(-1, nW, B))
-                               ).reshape(-1, mx * B)).reshape(N, mx, B)
-                Kf += np.exp(-geo.rho * geo.g.s)[:, None, None] * np.einsum("jk,njb->nkb", self.Lx, ALx)
+        if ALx is not None:
+            Kf += np.exp(-geo.rho * geo.g.s)[:, None, None] * np.einsum("jk,njb->nkb", self.Lx, ALx)
         # Phi' K f_t per time row, then c_t = theta (I - theta K_G)^-1 Phi' K f_t
         fp = (geo.Ipast @ phi.reshape(N, -1)).reshape(-1, nW, B)
         ff = (geo.Ifut @ fU.reshape(N, -1)).reshape(-1, nW, B)
@@ -703,9 +804,9 @@ class Tilt:
             Kf = Kf + np.einsum("nkd,d->nk", self.K_nodes(), own)[:, :, None]
             F = F + np.einsum("rda,d->ra", self._psi_rows(), own)[:, :, None]
         Cc = th * np.matmul(self.Sg, F)                                          # (rows, nV, B)
-        if parts:                       # seed_operator: A f_t below and above t, the Galerkin coefficients, f_t itself
-            return AL, AU, Cc, phi, fU
         D = th * Kf + th * np.matmul(self.Psi_node, Cc[geo.node_row])
+        if parts:                       # seed_operator: A f_t below and above t, the Galerkin coefficients, f_t and Delta
+            return AL, AU, Cc, phi, fU, D
         if n0:
             Dxi = th * F[:, self.nVb:] + th * np.einsum("ia,rab->rib", self.Cxi, Cc)   # (rows, n0, B): the correction on the initial shocks
             return np.concatenate([D, Dxi[geo.node_row]], axis=1)                # carried along each time row, read on s = 0
@@ -954,9 +1055,11 @@ class ConsistentTilt(Tilt):
         margin = 1.0 - self.th_row[:, None] * lam                                          # (rows, nV): I - theta_t K_{t,G}'s spectrum
         self.info = {"min_abs_margin": float(np.abs(margin).min()), "min_margin": float(margin.min()),
                      "theta_lambda_max_t": float((self.th_row[:, None] * lam).max())}
-        if self.info["min_abs_margin"] < 1e-8:
+        if self.info["min_margin"] <= 1e-8:
+            if self.info["min_margin"] <= 0.0:
+                raise RiskBreakdown(agent.name, th, self.info["theta_lambda_max_t"] / th if th else 0.0)
             raise ValueError(f"consistent planning for {agent.name}: I - theta K_t is singular at some date (1 - theta lambda = "
-                             f"{self.info['min_abs_margin']:.1e}); the date's condition P_t S_t f_t = 0 is not well posed there")
+                             f"{self.info['min_margin']:.1e}); the date's condition P_t S_t f_t = 0 is not well posed there")
         self.Sg_t = np.linalg.inv(np.eye(KG.shape[1])[None] - self.th_row[:, None, None] * KG)
         if self.mx:
             zxa = self.zx.transpose(1, 0, 2).reshape(N, -1)
@@ -970,7 +1073,7 @@ class ConsistentTilt(Tilt):
         extra = self.fUc[ui] if (self.mx and self.fUc is not None) else None
         own = self.Ldelta[ui] if self.mx else None
         Z = np.asarray(Zw)[:, :, :nW, None]
-        AL, AU, _, phi, fU = self._delta(ui, Z, extra=extra, parts=True, own=own)
+        AL, AU, _, phi, fU, _ = self._delta(ui, Z, extra=extra, parts=True, own=own)
         AU, phi, fU = AU[..., 0], phi[..., 0], fU[..., 0]
         lc = geo.lp_cont
         # K_t f_t at the nodes (t, u): tau >= t only

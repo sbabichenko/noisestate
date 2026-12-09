@@ -33,6 +33,14 @@ from numpy.polynomial import legendre
 
 
 _GAUSS: dict = {}
+_ONES = np.ones(0)
+
+
+def _ones(n: int) -> np.ndarray:
+    global _ONES
+    if _ONES.size < n:
+        _ONES = np.ones(n)
+    return _ONES[:n]
 
 
 class _Pieces:
@@ -42,34 +50,74 @@ class _Pieces:
     those.  on_u(Y): the operators (m, N, N) with C[a, i] = sum_j T[a, i, j] Y[j] (Y contracted on the v side); on_v(W):
     C[a, j] = sum_i W[i] T[a, i, j]."""
 
-    def __init__(self, n: int, P: int, N: int, a, pu, pv, K):
+    def __init__(self, n: int, P: int, N: int, a, pu, pv, K, only_side: Optional[str] = None):
         self.n, self.P, self.N = n, P, N
         self.a, self.pu, self.pv, self.K = a, pu, pv, np.ascontiguousarray(K)
+        self._has_blocks = bool(K.shape[0])
+        self._only_side = only_side
         self._seg = {}
+        if only_side is not None and self._has_blocks:
+            self._segments(only_side)
 
     def _segments(self, side: str):
-        """(order, starts, rows, panels): the groups ordered by (a, output panel) and the starts of their runs."""
+        """(q_segs, B, indptr, indices, data): per input panel q, (q, start_col, end_col, K_q^T (n, cnt*n)) writing
+        into a flat (m, B*n) block buffer, followed by a tiny (N*P, B) CSR indicator matrix (all ones, nnz = B)
+        applied via csr_matvecs to sum blocks into C-ordered (m, N*P, n) with zero fancy-index scatter and zero
+        output transpose copy."""
         hit = self._seg.get(side)
         if hit is None:
+            from scipy.sparse import csr_matrix
+            inp = self.pv if side == "u" else self.pu
             out = self.pu if side == "u" else self.pv
-            key = self.a * self.P + out
-            order = np.argsort(key, kind="stable")
-            ks = key[order]
-            starts = np.flatnonzero(np.r_[True, ks[1:] != ks[:-1]]) if ks.size else np.zeros(0, int)
-            Ko = np.ascontiguousarray(self.K[order] if side == "u" else self.K[order].transpose(0, 2, 1))
-            inp = (self.pv if side == "u" else self.pu)[order]
-            hit = self._seg[side] = (Ko, inp, starts, self.a[order][starts], out[order][starts])
+            q_segs = []
+            idxs = []
+            off = 0
+            for q in range(self.P):
+                sel = np.flatnonzero(inp == q)
+                if sel.size:
+                    idx = (self.a[sel] * self.P + out[sel]).astype(np.int32)
+                    blocks = self.K[sel] if side == "u" else self.K[sel].transpose(0, 2, 1)
+                    cnt = idx.size
+                    q_segs.append((q, off * self.n, (off + cnt) * self.n,
+                                   np.ascontiguousarray(blocks.reshape(-1, self.n).T)))
+                    idxs.append(idx)
+                    off += cnt
+            B = off
+            if B:
+                all_idx = np.concatenate(idxs)
+                R = csr_matrix((_ones(B), (all_idx, np.arange(B, dtype=np.int32))), shape=(self.N * self.P, B))
+                R.sort_indices()
+                hit = self._seg[side] = (q_segs, B, R.indptr.astype(np.int32), R.indices.astype(np.int32))
+            else:
+                hit = self._seg[side] = ([], 0, None, None)
+            if self._only_side == side or len(self._seg) == 2:
+                self.K = self.a = self.pu = self.pv = None
         return hit
 
     def _apply(self, X: np.ndarray, side: str) -> np.ndarray:
+        from scipy.sparse import _sparsetools
         n, P, N = self.n, self.P, self.N
         m = X.shape[1]
-        out = np.zeros((N, P, n, m))
-        if self.K.shape[0]:
-            Ko, inp, starts, rows, panels = self._segments(side)
-            Z = np.matmul(Ko, X.reshape(P, n, m)[inp])                          # every block on its input panel
-            out[rows, panels] = np.add.reduceat(Z, starts, axis=0)             # summed per output block
-        return np.ascontiguousarray(out.reshape(N, N, m).transpose(2, 0, 1))
+        if not self._has_blocks:
+            return np.zeros((m, N, N))
+        q_segs, B, indptr, indices = self._segments(side)
+        if not B:
+            return np.zeros((m, N, N))
+        data = _ones(B)
+        Xt = np.ascontiguousarray(X.T).reshape(m, P, n)
+        # Keep the flat block buffer <= 4 MiB so large m (e.g. ch5_m12) stays in L3 cache without RSS spikes.
+        cm = max(1, (1 << 19) // max(1, B * n))
+        Y = np.empty((min(m, cm), B * n))
+        out = np.zeros((m, N * P, n))
+        for k0 in range(0, m, cm):
+            k1 = min(m, k0 + cm)
+            Yk = Y[:k1 - k0]
+            Xtk = Xt[k0:k1]
+            for q, a, b, KqT in q_segs:
+                np.matmul(Xtk[:, q], KqT, out=Yk[:, a:b])
+            for j in range(k1 - k0):
+                _sparsetools.csr_matvecs(N * P, B, n, indptr, indices, data, Yk[j], out[k0 + j].ravel())
+        return out.reshape(m, N, N)
 
     def on_u(self, Y: np.ndarray) -> np.ndarray:
         return self._apply(Y, "u")
@@ -381,15 +429,15 @@ class AgeGrid:
 
     _PIECE_OUTER_BYTES = 64 * 1024**2
 
-    def _pieces(self, points):
+    def _pieces(self, points, only_side: Optional[str] = None):
         # Keep the vectorized path for small quadratures. Above 64 MiB of
         # temporary outer products, direct panel contractions are faster and
         # keep memory proportional to the point reads and final blocks.
         if sum(len(x) for x, y, w, sx, sy in points) * self.n**2 * 8 > self._PIECE_OUTER_BYTES:
-            return self._pieces_blockwise(points)
-        return self._pieces_outer(points)
+            return self._pieces_blockwise(points, only_side=only_side)
+        return self._pieces_outer(points, only_side=only_side)
 
-    def _pieces_blockwise(self, points):
+    def _pieces_blockwise(self, points, only_side: Optional[str] = None):
         """Reduce quadrature directly into panel blocks, without a Q*n*n temporary.
 
         Resolving a weak oscillation can require thousands of integration points;
@@ -410,9 +458,9 @@ class AgeGrid:
                 blocks.append((U[select] * weights[select, None]).T @ V[select])
                 rows.append(a); pu_all.append(key // self.P); pv_all.append(key % self.P)
         return _Pieces(self.n, self.P, self.N, np.asarray(rows, int), np.asarray(pu_all, int),
-                       np.asarray(pv_all, int), np.asarray(blocks).reshape(-1, self.n, self.n))
+                       np.asarray(pv_all, int), np.asarray(blocks).reshape(-1, self.n, self.n), only_side=only_side)
 
-    def _pieces_outer(self, points):
+    def _pieces_outer(self, points, only_side: Optional[str] = None):
         """The block form of a tensor T[a, i, j] = sum_q w_q u_i(x_q) v_j(y_q) built from its quadrature: `points` gives per
         node a (ascending) the arrays (x, y, w, side_x, side_y); every Gauss piece lies in one panel pu of the u side and one
         pv of the v side, so T is the sum over the groups (a, pu, pv) of the n x n blocks K = sum w U' V.  Returns _Pieces."""
@@ -422,7 +470,7 @@ class AgeGrid:
                 A.append(np.full(len(x), a)); X.append(x); Y.append(y); W.append(w); SX.append(np.full(len(x), sx)); SY.append(np.full(len(x), sy))
         n, P = self.n, self.P
         if not A:
-            return _Pieces(n, P, self.N, np.zeros(0, int), np.zeros(0, int), np.zeros(0, int), np.zeros((0, n, n)))
+            return _Pieces(n, P, self.N, np.zeros(0, int), np.zeros(0, int), np.zeros(0, int), np.zeros((0, n, n)), only_side=only_side)
         A, X, Y, W = np.concatenate(A), np.concatenate(X), np.concatenate(Y), np.concatenate(W)
         SX, SY = np.concatenate(SX), np.concatenate(SY)
         pu = np.zeros(len(X), int); U = np.zeros((len(X), n)); pv = np.zeros(len(X), int); V = np.zeros((len(X), n))
@@ -440,7 +488,7 @@ class AgeGrid:
         key, A, pu, pv, U, V, W = key[order], A[order], pu[order], pv[order], U[order], V[order], W[order]
         starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
         K = np.add.reduceat((U * W[:, None])[:, :, None] * V[:, None, :], starts, axis=0)          # (G, n, n)
-        return _Pieces(n, P, self.N, A[starts], pu[starts], pv[starts], K)
+        return _Pieces(n, P, self.N, A[starts], pu[starts], pv[starts], K, only_side=only_side)
 
     def _conv_pieces(self, cls) -> "_Pieces":
         """The shifted convolution T[a, i, j] = int_0^a l_i(b) y_j(a - b) db, y_j the basis kernel of class cls, in block form
@@ -495,7 +543,7 @@ class AgeGrid:
                     pts.append((np.zeros(0), np.zeros(0), np.zeros(0), +1, +1)); continue
                 xs, ws = self._gauss_pieces(lo, hi, [b + sw for b in bp] + [b + sz - a for b in bp], m)
                 pts.append((xs - sw, a + xs - sz, ws * np.exp(-float(rho) * xs), +1, +1))
-            hit = memo[key] = self._pieces(pts)
+            hit = memo[key] = self._pieces(pts, only_side="v")
         return hit
 
     def corr_ops_shifted(self, W: np.ndarray, rho: float, cw, cz) -> np.ndarray:

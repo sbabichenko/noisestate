@@ -133,19 +133,24 @@ class MonitoredDeviations:
                     B[rows] = -rhs
                     if (n, ui) in seed_consts:
                         B[rows] -= seed_consts[(n, ui)][i]
-                X = np.linalg.solve(A, B)                                           # one factorisation, every origin control
+                try:
+                    X = np.linalg.solve(A, B)                                           # one factorisation, every origin control
+                except np.linalg.LinAlgError as exc:
+                    raise ValueError(f"monitoring response system for origin {i!r} is singular") from exc
                 Di = X.T.reshape(shapes[i])
                 change = max(change, float(np.abs(Di - D[i]).max() / max(1e-300, np.abs(Di).max())) if i in D else np.inf)
                 D[i] = Di
             for j in origins:
                 Rmon[j] = self._frozen_responses(j, setup[j], D[j], shapes[j][0])
-            if change < best[0]:
+            if np.isfinite(change) and change < best[0]:
                 best = (change, dict(D), dict(Rmon)); best_round = it
             # the iteration reaches rounding (about 1e-11) and then only wanders: stop at 1e-10, or once 10 rounds
             # have not improved on the best, and keep the best round
             if change < 1e-10 or it - best_round > 10:
                 break
         change, D, Rmon = best
+        if D is None:
+            raise ValueError("monitored response-kernel iteration produced non-finite values before settling")
         W = {}                                          # the seed worlds of the best round's kernels
         for i in origins:
             ctrls, Z0, C = setup[i]

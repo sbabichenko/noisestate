@@ -49,17 +49,24 @@ def psd_extremes(M: np.ndarray):
     from scipy.sparse.linalg import LinearOperator, eigsh
     n = M.shape[0]
     v0 = np.random.default_rng(0).standard_normal(n)
-    hi = float(eigsh(LinearOperator((n, n), matvec=lambda v: M @ v, dtype=float), k=1, which="LA", tol=1e-13, v0=v0,
-                     return_eigenvectors=False)[0])
-    C, info = dpotrf(M, lower=1, clean=0, overwrite_a=1)
+    try:
+        hi = float(eigsh(LinearOperator((n, n), matvec=lambda v: M @ v, dtype=float), k=1, which="LA", tol=1e-13, v0=v0,
+                         return_eigenvectors=False)[0])
+    except Exception:
+        return None
+    # M is symmetric C-order -> M.T is identical and Fortran-order, so dpotrf(M.T, overwrite_a=1) works truly in place.
+    C, info = dpotrf(M.T, lower=1, clean=0, overwrite_a=1)
     if info != 0:
         return None
 
     def inv(v):
         y = solve_triangular(C, v, lower=True, check_finite=False)
         return solve_triangular(C, y, lower=True, trans="T", check_finite=False)
-    mu = float(eigsh(LinearOperator((n, n), matvec=inv, dtype=float), k=1, which="LA", tol=1e-12, v0=v0,
-                     return_eigenvectors=False)[0])
+    try:
+        mu = float(eigsh(LinearOperator((n, n), matvec=inv, dtype=float), k=1, which="LA", tol=1e-12, v0=v0,
+                         return_eigenvectors=False)[0])
+    except Exception:
+        return None
     return 1.0 / mu, hi
 
 

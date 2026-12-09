@@ -344,6 +344,7 @@ class SpectralFiniteSolver(SpectralMeans, MonitoredDeviations, EngineBase):
         3's free maps at 12 nodes, the band's tip being where a map represents its actions worst).  The fixed point
         then runs on the free entries only (free_mask).  t_lo <= 0 clears it."""
         c = self.c
+        self.__dict__.pop("_prec_cache", None)
         if not t_lo > 0:
             c.unfreeze(); self._fixed_disc = {}; self._fixed_actions = {}; return
         if maps is None or self.init_kind(maps) != "maps":
@@ -553,8 +554,9 @@ class SpectralFiniteSolver(SpectralMeans, MonitoredDeviations, EngineBase):
         Bsub = sub(idx, cols)
         if Rm is not None:
             Bsub = Bsub @ Rm
-        G = sum((Bsub[k] * w[:, None]).T @ Bsub[k] for k in range(nW))
-        rhs = np.stack([sum((Bsub[k] * w[:, None]).T @ cact[ui, idx, k] for k in range(nW)) for ui in range(nU)])
+        Bw = (Bsub[:nW] * w[None, :, None]).reshape(nW * idx.size, Bsub.shape[2])
+        G = Bw.T @ Bsub[:nW].reshape(nW * idx.size, Bsub.shape[2])
+        rhs = np.ascontiguousarray(cact[:, idx, :nW].transpose(0, 2, 1)).reshape(nU, nW * idx.size) @ Bw
         if Rm is not None:
             corners = {}
             for j, node in enumerate(idx):
@@ -831,12 +833,24 @@ class SpectralFiniteSolver(SpectralMeans, MonitoredDeviations, EngineBase):
     def _tilt(self, agent: Agent, maps, foc, R):
         """A risk-averse agent's correction (risk.Tilt) frozen at the profile `maps`: the cost kernel K and its spectrum in
         their closed loop, the spike responses R of the continuation (the envelope, as FocOps has them); None at a
-        continuation step of zero risk aversion.  An iterate past the breakdown is answered at a smaller theta (clip)."""
+        continuation step of zero risk aversion.  An iterate past the breakdown is answered at a smaller theta (clip).
+        The profile-dependent core of Tilt (K, its spectrum, Psi, path reads of zeta) is cached for the current maps so
+        monitoring rounds on one profile rebuild only the R-dependent pieces."""
         from .risk import Tilt, geometry
         th = self._theta(agent)
         if not th:
             return None
-        return Tilt(geometry(self.c, self.settings), foc, agent, th, self._profile_world(maps), R, clip=True)
+        key = self._maps_key(maps)
+        cache = self.__dict__.setdefault("_tilt_cache", (None, {}))
+        if cache[0] != key:
+            cache = self._tilt_cache = (key, {})
+        ck = (agent.name, th)
+        base = cache[1].get(ck)
+        if base is not None:
+            return base.for_responses(foc, R)
+        tl = Tilt(geometry(self.c, self.settings), foc, agent, th, self._profile_world(maps), R, clip=True)
+        cache[1][ck] = tl
+        return tl
 
     def _responses_on(self, agent: Agent, maps, R0: np.ndarray) -> np.ndarray:
         """(n_prim N, nU): the world's response to a unit spike of each of the agent's controls with its own later reactions
@@ -859,7 +873,10 @@ class SpectralFiniteSolver(SpectralMeans, MonitoredDeviations, EngineBase):
         A = np.eye(nU * N) - np.block([[GY[v] @ Resp[w] for w in range(nU)] for v in range(nU)])
         out = np.empty_like(R0)
         for ui in range(nU):
-            cvec = np.linalg.solve(A, np.concatenate([GY[v] @ R0[:, ui] for v in range(nU)]))
+            try:
+                cvec = np.linalg.solve(A, np.concatenate([GY[v] @ R0[:, ui] for v in range(nU)]))
+            except np.linalg.LinAlgError as exc:
+                raise ValueError(f"{agent.name}: singular response closure (I - G R) in finite consistent planning") from exc
             out[:, ui] = R0[:, ui] + sum(Resp[w] @ cvec[w * N:(w + 1) * N] for w in range(nU))
         return out
 

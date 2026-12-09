@@ -97,7 +97,7 @@ class StationaryTilt:
     with and without the own reactions, and the lattice operators; shift() is Delta (nU, N, nW)."""
 
     def __init__(self, solver, agent, maps: Dict[str, np.ndarray], theta: float, h: Optional[float] = None,
-                 horizon: Optional[float] = None):
+                 horizon: Optional[float] = None, passive=None, Foff=None):
         c = solver.c; g = c.grid
         self.solver, self.c, self.agent, self.theta = solver, c, agent, float(theta)
         self.N, self.nW, self.L, self.rho = c.N, c.nW, float(g.L), float(c.rho)
@@ -106,14 +106,27 @@ class StationaryTilt:
                                       "discounted continuation)")
         c.use_maps(maps)
         self._maps = maps
+        if passive is not None:
+            self._passive_cache = passive
         self._qpast: Dict[float, np.ndarray] = {}
         nW = self.nW
         nU = len(agent.controls)
         self.Z = Z = c.closed_loop(maps)[:, :nW]
-        self.Ron = Ron = self._responses_on(solver, maps)
+        R0 = solver._spikes(c, maps, agent)[1]
+        self.Ron = Ron = self._responses_on(solver, maps, R0=R0)
         atoms, Q, q = c.loss[agent.name]
         self.atoms, self.Q = list(atoms), np.asarray(Q, dtype=float)
         self.z = np.stack([c.shift(lag) @ Z[c.block(nm)] for nm, lag in atoms])                    # (m, N, nW)
+        # When Q is rank-deficient (e.g. Kyle-Back's -D V + D P + eps D^2 has m = 3 atoms of rank 2), diagonalise
+        # Q = V diag(lam) V' and keep only nonzero modes for _K's FFT convolutions (fewer FFTs per GMRES matvec).
+        Qs = 0.5 * (self.Q + self.Q.T)
+        ev, evec = np.linalg.eigh(Qs)
+        nz = np.abs(ev) > 1e-14 * max(1e-300, float(np.abs(ev).max()))
+        if int(nz.sum()) < len(atoms):
+            self._q_lam = ev[nz]
+            self._q_vec = evec[:, nz]                                                              # (m, r)
+        else:
+            self._q_lam = self._q_vec = None
         self.Rj = np.stack([np.stack([c.shift(lag) @ Ron[c.block(nm), ui] for nm, lag in atoms], axis=0) for ui in range(nU)])   # (nU, m, N)
         integ = (getattr(c, "integrals", None) or {}).get(agent.name)
         self.mx = 0
@@ -128,15 +141,15 @@ class StationaryTilt:
         self.hs = [self.L / n_age, self.L / (2 * n_age)]
         self.U = float(horizon) if horizon else self.L + 20.0 / self.rho               # e^{-20} of the discounted weight beyond
         # the FOC kernels (past part) with the own reactions on and off
-        R0 = solver._spikes(c, maps, agent)[1]
-        Roff = solver._impulse_responses(agent, maps, R0)
         Fon = solver._foc_operators(agent, Ron, envelope=False)
-        Foff = solver._foc_operators(agent, Roff)
+        if Foff is None:
+            Roff = solver._impulse_responses(agent, maps, R0)
+            Foff = solver._foc_operators(agent, Roff)
         self.phi_on = np.stack([Fon[ui] @ Z for ui in range(nU)])                                   # (nU, N, nW)
         self.phi_off = np.stack([Foff[ui] @ Z for ui in range(nU)])
         self.gmres = []
 
-    def _responses_on(self, solver, maps) -> np.ndarray:
+    def _responses_on(self, solver, maps, R0=None) -> np.ndarray:
         """(n_prim N, nU): the world's response to a unit spike of each of the agent's controls with its own later reactions
         ON.  The closed loop carries a control's impulse to the other agents' rows only when its owner is switched off
         (closed_loop's impulse columns), so the responses start from those (R0: the others reacting) and add the agent's own
@@ -146,7 +159,8 @@ class StationaryTilt:
         c, agent = self.c, self.agent
         N, nP = c.N, len(c.prim)
         nU = len(agent.controls)
-        R0 = solver._spikes(c, maps, agent)[1]                                     # (nP N, nU), own reactions off
+        if R0 is None:
+            R0 = solver._spikes(c, maps, agent)[1]                                 # (nP N, nU), own reactions off
         Resp = solver._response_operators(agent, R0)                               # per control (nP N, N), own block I
         excl = frozenset(agent.controls)
         A = []                                                                     # per row: (N, nP N) the regular read
@@ -166,7 +180,10 @@ class StationaryTilt:
         lhs = np.eye(nU * N) - M @ RespAll
         out = np.empty_like(R0)
         for ui in range(nU):
-            cvec = np.linalg.solve(lhs, M @ R0[:, ui])
+            try:
+                cvec = np.linalg.solve(lhs, M @ R0[:, ui])
+            except np.linalg.LinAlgError as exc:
+                raise ValueError(f"{agent.name}: singular response closure (I - M R) in stationary CARA") from exc
             out[:, ui] = R0[:, ui] + RespAll @ cvec
         return out
 
@@ -176,9 +193,14 @@ class StationaryTilt:
         ages = h * np.arange(Na + 1)
         I = self._geo(("I", round(h, 12)), lambda: self._lattice_interp(ages))
         half = np.ones(Na + 1); half[0] = half[-1] = 0.5             # the cut at ages 0 and L: half the one-sided value
-        zt = np.einsum("an,jnc->ajc", I, self.z) * half[:, None, None]                                  # (Na + 1, m, nW)
+        z_raw = np.einsum("an,jnc->ajc", I, self.z)                                                     # (Na + 1, m, nW)
+        zt = z_raw * half[:, None, None]
         Rt = np.einsum("an,ujn->uaj", I, self.Rj)                                                        # (nU, Na + 1, m)
-        out = {"h": h, "Na": Na, "ages": ages, "I": I, "half": half, "zt": zt, "Rt": Rt}
+        disc_ages = np.exp(-self.rho * ages)
+        out = {"h": h, "Na": Na, "ages": ages, "I": I, "half": half, "z_raw": z_raw, "zt": zt, "Rt": Rt,
+               "disc_ages": disc_ages}
+        if self._q_vec is not None:
+            out["zt_q"] = np.einsum("ajc,jr->arc", zt, self._q_vec)                                     # (Na + 1, r, nW)
         if self.mx:
             out["zxt"] = np.einsum("an,jnc->ajc", I, self.zx) * half[:, None, None]
             out["Rxt"] = np.einsum("an,ujn->uaj", I, self.Rx)
@@ -187,7 +209,9 @@ class StationaryTilt:
         out["Nt"] = Nt = Nf + 1                                       # tau_k = k h, k = 0 .. Nf
         tau = h * np.arange(Nt)
         wt = np.ones(Nt); wt[0] = 0.5
-        out["dtau"] = h * wt * np.exp(-self.rho * tau)                # the tau quadrature with the discount
+        disc_tau = np.exp(-self.rho * tau)
+        out["dtau"] = h * wt * disc_tau                               # the tau quadrature with the discount
+        out["disc_ind"] = wt * disc_tau                               # 1_{u >= 0} (half at 0) times e^{-rho tau}
         out["tau"] = tau
         return out
 
@@ -251,18 +275,30 @@ class StationaryTilt:
         line: the same convolutions as _A / _At's, rounding-level different)."""
         from scipy import fft as sf
         h, Na, Nt, Nu = lat["h"], lat["Na"], lat["Nt"], lat["Nu"]
-        m = lat["zt"].shape[1]
-        keys = ("zt", "zxt") if self.mx else ("zt",)
+        use_q = self._q_vec is not None
+        zkey = "zt_q" if use_q else "zt"
+        m = lat[zkey].shape[1]
+        keys = (zkey, "zxt") if self.mx else (zkey,)
         f, SZ = self._stacked(lat, keys, G.shape[1], False)
-        AG = h * sf.irfft(np.einsum("jcf,cf->jf", SZ, sf.rfft(G, f, axis=-1)), f, axis=-1)[:, Na:Na + Nt]   # (m + mx, Nt)
-        B = lat["dtau"][None, :] * (self.Q @ AG[:m])
+        rG = sf.rfft(G, f, axis=-1)
+        acc = SZ[:, 0] * rG[0]
+        for cc in range(1, self.nW):
+            acc += SZ[:, cc] * rG[cc]
+        AG = h * sf.irfft(acc, f, axis=-1)[:, Na:Na + Nt]                               # (m_eff + mx, Nt)
+        if use_q:
+            B = (self._q_lam[:, None] * lat["dtau"][None, :]) * AG[:m]
+        else:
+            B = lat["dtau"][None, :] * (self.Q @ AG[:m])
         if self.mx:
             B = np.concatenate([B, lat["dtau"][None, :] * (self.Lx @ G[:, Na:Na + Nt])])
         f2, SZt = self._stacked(lat, keys, Nt, True)
-        out = sf.irfft(np.einsum("jcf,jf->cf", SZt, sf.rfft(B, f2, axis=-1)), f2, axis=-1)[:, :Nu]
+        rB = sf.rfft(B, f2, axis=-1)
+        acc2 = SZt[0] * rB[0]
+        for jj in range(1, rB.shape[0]):
+            acc2 += SZt[jj] * rB[jj]
+        out = sf.irfft(acc2, f2, axis=-1)[:, :Nu]
         if self.mx:
-            ind = np.ones(Nt); ind[0] = 0.5                                              # 1_{u >= 0}, half at u = 0
-            out[:, Na:Na + Nt] += (ind * np.exp(-self.rho * lat["tau"]))[None, :] * (self.Lx.T @ AG[m:])
+            out[:, Na:Na + Nt] += lat["disc_ind"][None, :] * (self.Lx.T @ AG[m:])
         return out
 
     def _f(self, lat, ui: int):
@@ -274,8 +310,8 @@ class StationaryTilt:
         # future part: f(u) = sum_j int_u^L e^{-rho tau} R_j(tau) (Q z)_j(tau - u) dtau, u = i' h in (0, L]: the trapezoid on
         # the lattice points tau_k, k = i' .. Na (z read at its own value, the ends at half weight)
         Rt = lat["Rt"][ui]                                                               # (Na + 1, m)
-        Qz = np.einsum("ji,aic->ajc", self.Q, np.einsum("an,jnc->ajc", lat["I"], self.z))  # (Na + 1, m, nW), unhalved
-        disc = np.exp(-self.rho * lat["ages"])
+        Qz = np.einsum("ji,aic->ajc", self.Q, lat["z_raw"])                              # (Na + 1, m, nW), unhalved
+        disc = lat["disc_ages"]
         fut = np.zeros((Na + 1, self.nW))
         m = Rt.shape[1]
         if Na * m * self.nW <= 2500:
@@ -308,7 +344,7 @@ class StationaryTilt:
             fut[:Na] -= 0.5 * (V[:Na, :, None] * Qz[0][None]).sum(axis=1)                # k = ip
             fut[:Na] -= 0.5 * np.einsum("j,ijc->ic", V[Na], Qz[Na - ips])              # k = Na
         if self.mx:
-            fut += np.exp(-self.rho * lat["ages"])[:, None] * (lat["Rxt"][ui] @ self.Lx)            # u = 0 .. L (0+ at u = 0)
+            fut += disc[:, None] * (lat["Rxt"][ui] @ self.Lx)                            # u = 0 .. L (0+ at u = 0)
             fut[Na] *= 0.5                                                               # u = L: the cut, half its value
         F[:, Na + 1:2 * Na + 1] = fut[1:].T
         F[:, Na] = 0.5 * (past[0] + fut[0])                                              # u = 0: the average of the two sides
@@ -320,17 +356,23 @@ class StationaryTilt:
         finite (K_0's past-past block, the seen shocks', can be large: a Kyle insider's inventory)."""
         from scipy.sparse.linalg import LinearOperator, gmres
         nW, Nu, th = self.nW, lat["Nu"], self.theta
-        op = LinearOperator((nW * Nu, nW * Nu), matvec=lambda x: x - th * self._K(lat, self._sigma(lat, x.reshape(nW, Nu))).ravel(),
+        gr = self._graph(lat)
+        op = LinearOperator((nW * Nu, nW * Nu), matvec=lambda x: x - th * self._K(lat, self._sigma(lat, x.reshape(nW, Nu), gr)).ravel(),
                             dtype=float)
         b = F.ravel()
         # started from the last solution of the same (agent, control, lattice): the fixed point's iterates and the stability
         # matvecs' perturbations move it little, and GMRES's tolerance is relative to b, not to the start's residual
         memo = self.solver.__dict__.setdefault("_tilt_x0", {}) if key is not None else {}
         x0 = memo.get(key)
-        x, info = gmres(op, b, x0=x0 if x0 is not None and x0.shape == b.shape else None, rtol=1e-12, atol=0.0, restart=200, maxiter=50)
-        res = float(np.linalg.norm(op @ x - b) / max(np.linalg.norm(b), 1e-300))
+        last_res = []
+        x, info = gmres(op, b, x0=x0 if x0 is not None and x0.shape == b.shape else None, rtol=1e-12, atol=0.0,
+                        restart=200, maxiter=50, callback=last_res.append, callback_type="pr_norm")
+        if info == 0 and last_res and last_res[-1] <= 1e-11:
+            res = float(last_res[-1])
+        else:
+            res = float(np.linalg.norm(op @ x - b) / max(np.linalg.norm(b), 1e-300))
         self.gmres.append((info, res))
-        if res > 1e-8:
+        if not (res <= 1e-8):
             raise ValueError(f"the stationary risk correction's solve (I - theta K_0 Sigma) g = f_0 did not converge (residual {res:.1e})")
         if key is not None:
             memo[key] = x.copy()
@@ -344,33 +386,44 @@ class StationaryTilt:
         b = self.Q @ self._A(lat, lat["zt"], G)                                          # (m, Nt)
         bx = self.Lx @ G[:, Na:] if self.mx else None
         ages = gr.nodes if ages is None else np.asarray(ages, dtype=float)
+        rows, IL, W = self._geo(("read", round(h, 12), ages.tobytes()), lambda: self._read_rows(h, ages))
+        if W is not None:
+            nw = W.shape[2]
+            C = (W.reshape(-1, nw) @ b[:, :nw].T).reshape(ages.size, self.N * b.shape[0])
+            out = C @ self.z.transpose(1, 0, 2).reshape(self.N * b.shape[0], self.nW)
+            if self.mx:
+                Cx = (W.reshape(-1, nw) @ bx[:, :nw].T).reshape(ages.size, self.N * self.mx)
+                out = out + Cx @ self.zx.transpose(1, 0, 2).reshape(self.N * self.mx, self.nW)
+            return self.theta * out
         out = np.zeros((ages.size, self.nW))
-        rows, IL = self._geo(("read", round(h, 12), ages.tobytes()), lambda: self._read_rows(h, ages))
         zL = np.einsum("n,jnc->jc", IL, self.z)
         zxL = np.einsum("n,jnc->jc", IL, self.zx) if self.mx else None
+        zt_flat = self.z.reshape(-1, self.nW)
+        zxt_flat = self.zx.reshape(-1, self.nW) if self.mx else None
         for n, (K, wd, frac, Iz, s, d_last, d_up) in enumerate(rows):
-            zk = np.einsum("kn,jnc->kjc", Iz, self.z)
-            val = np.einsum("k,kjc,jk->c", wd, zk, b[:, :K + 1])
+            Wb = (b[:, :K + 1] * wd[None, :]) @ Iz                                       # (m, N)
+            val = Wb.ravel() @ zt_flat
             if frac > 1e-14:
                 bu = (1 - s) * b[:, K] + s * b[:, K + 1]
-                val += 0.5 * frac * (d_last * np.einsum("jc,j->c", zk[-1], b[:, K])
-                                     + d_up * np.einsum("jc,j->c", zL, bu))
+                val = val + 0.5 * frac * (d_last * ((b[:, K] @ (Iz[-1] @ self.z.transpose(1, 0, 2).reshape(self.N, -1)).reshape(b.shape[0], self.nW)))
+                                          + d_up * (bu @ zL))
             if self.mx:
-                zxk = np.einsum("kn,jnc->kjc", Iz, self.zx)
-                val += np.einsum("k,kjc,jk->c", wd, zxk, bx[:, :K + 1])
+                Wbx = (bx[:, :K + 1] * wd[None, :]) @ Iz
+                val = val + Wbx.ravel() @ zxt_flat
                 if frac > 1e-14:
                     bxu = (1 - s) * bx[:, K] + s * bx[:, K + 1]
-                    val += 0.5 * frac * (d_last * np.einsum("jc,j->c", zxk[-1], bx[:, K])
-                                         + d_up * np.einsum("jc,j->c", zxL, bxu))
+                    val = val + 0.5 * frac * (d_last * (bx[:, K] @ (Iz[-1] @ self.zx.transpose(1, 0, 2).reshape(self.N, -1)).reshape(self.mx, self.nW))
+                                              + d_up * (bxu @ zxL))
             out[n] = self.theta * val
         return out
 
     def _read_rows(self, h: float, ages):
-        """_read's quadrature at each age a (profile-free): (K, the weights with the discount, the partial interval frac,
-        the interpolation rows at tau_k + a, frac / h, e^{-rho tau_K}, e^{-rho (L - a)}), and the row reading age L."""
+        """_read's quadrature at each age a (profile-free): (rows, IL, W), with W (n_ages, N, nw) combining the
+        interpolation rows and weights (including the partial interval at L - a) when small enough to cache."""
         gr = self.c.grid
         IL = gr.interp([self.L], side=-1)[0]
         rows = []
+        nw = 0
         for a in ages:
             up = self.L - a
             K = int(np.floor(up / h + 1e-12))
@@ -382,7 +435,16 @@ class StationaryTilt:
             Iz = gr.interp(tk + a)
             Iz[tk + a >= self.L - 1e-12] = IL
             rows.append((K, w * np.exp(-self.rho * tk), frac, Iz, frac / h, np.exp(-self.rho * tk[-1]), np.exp(-self.rho * up)))
-        return rows, IL
+            nw = max(nw, K + (2 if frac > 1e-14 else 1))
+        W = None
+        if ages.size * self.N * nw <= 4_000_000:
+            W = np.zeros((ages.size, self.N, nw))
+            for n, (K, wd, frac, Iz, s, d_last, d_up) in enumerate(rows):
+                W[n, :, :K + 1] = Iz.T * wd[None, :]
+                if frac > 1e-14:
+                    W[n, :, K] += 0.5 * frac * (d_last * Iz[-1] + d_up * (1.0 - s) * IL)
+                    W[n, :, K + 1] += 0.5 * frac * d_up * s * IL
+        return rows, IL, W
 
     def risk_part(self, ui: int, h: float) -> np.ndarray:
         """theta K_0 S f_0^on on the past, at the age nodes (N, nW), on the lattice of step h."""
@@ -400,17 +462,23 @@ class StationaryTilt:
             self.richardson_gap = max(self.richardson_gap, float(np.abs(d2 - d1).max()))
         return np.stack(out)
 
+    def _passive_rows_cached(self):
+        """(ytil, yinst) of the agent's passive rows at this profile, built once per StationaryTilt."""
+        hit = self.__dict__.get("_passive_cache")
+        if hit is None:
+            Zpass = self.solver._spikes(self.c, self._maps, self.agent)[0]
+            hit = self._passive_cache = self.solver._passive_rows(self.agent, Zpass)
+        return hit
+
     # ------------------------------------------------------------------ the entropic cost of the date-0 continuation
     def _info_basis(self, lat, full: bool = True) -> np.ndarray:
         """An orthonormal basis (columns) of what the agent has seen by date 0, in the lattice's coordinates x = sqrt(h) g: each
         past step s = -L .. -h of each row r, h y_r(s - u) (its drift part, the passive row kernel) plus its point loadings
         (the noise it sees at s).  The rows are the passive ones (its own orders known and taken out)."""
-        solver, c = self.solver, self.c
         h, Na, Nu, nW = lat["h"], lat["Na"], lat["Nu"], self.nW
         key = round(h, 12)
         if key not in self._qpast:
-            Zpass = solver._spikes(c, self._maps, self.agent)[0]
-            ytil, yinst = solver._passive_rows(self.agent, Zpass)
+            ytil, yinst = self._passive_rows_cached()
             # the step s = u_m = -L + m h of row r: h y_r at the ages (m - i) h of the u_i <= s, plus its point loadings at u_m
             nR = len(ytil)
             n, q = nW * (Na + 1), nR * Na
@@ -455,7 +523,8 @@ class StationaryTilt:
         Q[:, :Na + 1] = Qp.reshape(nW, Na + 1, -1)
         return Q.reshape(nW * Nu, -1)
 
-    GRAPH_BOUND = 1e6                   # _graph: the pivot block's condition and the symbol's l1 norm past which the QR is used
+    GRAPH_BOUND = 1e6                   # _graph: the pivot block's condition past which the QR is used
+    GRAPH_L1_BOUND = 1e3                # _graph: symbol l1 norm past which normal equations I + X X' lose conditioning -> QR
 
     def _graph(self, lat):
         """The information's span as a graph over pivot coordinates, or None (then _info_basis's QR serves).
@@ -487,9 +556,7 @@ class StationaryTilt:
             return memo[key]
         memo[key] = None
         h, Na, nW = lat["h"], lat["Na"], self.nW
-        solver, c = self.solver, self.c
-        Zpass = solver._spikes(c, self._maps, self.agent)[0]
-        ytil, yinst = solver._passive_rows(self.agent, Zpass)
+        ytil, yinst = self._passive_rows_cached()
         nR = len(ytil)
         if nR == 0 or nR >= nW or Na < 1:
             return None
@@ -555,71 +622,101 @@ class StationaryTilt:
                 for p in range(nR):
                     acc += np.convolve(aF[:, ci, p], b[:, p, r])[:Na]
                 x[:, ci, r] = acc
-        if not np.all(np.isfinite(x)) or float(np.abs(x).sum(axis=0).max()) > self.GRAPH_BOUND:
+        if not np.all(np.isfinite(x)) or float(np.abs(x).sum(axis=0).max()) > self.GRAPH_L1_BOUND:
             return None
         # X dense (F coordinates (i, c) x P coordinates (m, p), time major): X[(i, c), (m, p)] = x[m - i][c, p], m >= i
         X = _upper_toeplitz(x)
         comp = nF <= nR
         # the Gram's lagged sums: complement (I + X X')[(i, c), (j, c')] (i <= j) = sum_{t = 0}^{Na-1-j} x[t + j - i] x[t]';
         # primal (I + X' X)[(m, p), (m', p')] (m <= m') = sum_{s = 0}^{m} x[s]' x[s + m' - m]
-        xp = np.concatenate([x, np.zeros_like(x)])                          # x[k] = 0 for k >= Na
-        lagged = sliding_window_view(xp, Na, axis=0)[:Na]                   # lagged[d, :, :, t] = x[t + d]
-        if comp:
-            prod = np.einsum("dcrt,tkr->dtck", lagged, x)                   # x[t + d] x[t]'
-        else:
-            prod = np.einsum("tcp,dcqt->dtpq", x, lagged)                   # x[t]' x[t + d]
-        S = np.cumsum(prod, axis=1)                                         # S[d, T] = the partial sum to T
-        del prod
         k = nF if comp else nR
         # the lower triangle only (the Cholesky reads no other): block (i + d, i) is block (i, i + d)', S[d, Na - 1 - d - i]
-        # (complement) or S[d, i] (primal), written one block diagonal at a time through the flat (Na Na, k, k) view
-        if k == 1:
-            # Scalar blocks can be filled directly in LAPACK's column-major
-            # layout, so its Cholesky does not need a second dense matrix.
-            Gm = np.zeros((Na, Na), order="F")
-            flat = Gm.ravel(order="F")
+        # (complement) or S[d, i] (primal), written one block diagonal at a time through the flat view
+        if k == 1 and nF == 1 and nR == 1:
+            v = x[:, 0, 0]
+            vp = np.concatenate([v, np.zeros(Na)])
+            S2 = np.empty((Na, Na))
+            np.multiply(sliding_window_view(vp, Na)[:Na], v[None, :], out=S2)
+            np.cumsum(S2, axis=1, out=S2)
+            # Fill upper triangle of C-order Gm (= lower triangle of F-order Gm.T) and factor in-place via dpotrf
+            # with clean=0: avoids both the F-order copy and cholesky's upper-triangle zeroing pass.
+            Gm = np.empty((Na, Na))
+            flat = Gm.ravel()
             for d in range(Na):
-                vals = S[d, Na - 1 - d::-1] if comp else S[d, :Na - d]
-                flat[d::Na + 1][:Na - d] = vals[:, 0, 0]
-            del flat, vals, S
+                flat[d::Na + 1][:Na - d] = S2[d, Na - 1 - d::-1] if comp else S2[d, :Na - d]
+            del flat, S2
         else:
-            G5 = np.zeros((Na, Na, k, k))
-            flat = G5.reshape(Na * Na, k, k)
-            for d in range(Na):
-                vals = S[d, Na - 1 - d::-1] if comp else S[d, :Na - d]
-                flat[d * Na::Na + 1][:Na - d] = vals.transpose(0, 2, 1)
-            del vals, S
-            Gm = G5.transpose(0, 2, 1, 3).reshape(Na * k, Na * k)
-            del G5, flat
+            xp = np.concatenate([x, np.zeros_like(x)])                          # x[k] = 0 for k >= Na
+            lagged = sliding_window_view(xp, Na, axis=0)[:Na]                   # lagged[d, :, :, t] = x[t + d]
+            if comp:
+                prod = np.einsum("dcrt,tkr->dtck", lagged, x)                   # x[t + d] x[t]'
+            else:
+                prod = np.einsum("tcp,dcqt->dtpq", x, lagged)                   # x[t]' x[t + d]
+            S = np.cumsum(prod, axis=1)                                         # S[d, T] = the partial sum to T
+            del prod
+            if k == 1:
+                Gm = np.empty((Na, Na))
+                flat = Gm.ravel()
+                for d in range(Na):
+                    vals = S[d, Na - 1 - d::-1] if comp else S[d, :Na - d]
+                    flat[d::Na + 1][:Na - d] = vals[:, 0, 0]
+                del flat, vals, S
+            else:
+                G5 = np.zeros((Na, Na, k, k))
+                flat = G5.reshape(Na * Na, k, k)
+                for d in range(Na):
+                    vals = S[d, Na - 1 - d::-1] if comp else S[d, :Na - d]
+                    flat[d * Na::Na + 1][:Na - d] = vals.transpose(0, 2, 1)
+                del vals, S
+                Gm = G5.transpose(0, 2, 1, 3).reshape(Na * k, Na * k)
+                del G5, flat
         Gm[np.diag_indices_from(Gm)] += 1.0
-        try:
-            Lc = cholesky(Gm, lower=True, overwrite_a=True, check_finite=False)
-        except np.linalg.LinAlgError:
-            return None
-        out = {"K0": np.array(K0, dtype=int), "P": P, "F": F, "X": X, "L": Lc, "comp": comp, "Na": Na}
+        from scipy.linalg.lapack import dpotrf, dtrtrs
+        if k == 1:
+            Lc, info = dpotrf(Gm.T, lower=1, clean=0, overwrite_a=1)
+            if info != 0:
+                return None
+        else:
+            try:
+                Lc = np.asfortranarray(cholesky(Gm, lower=True, overwrite_a=True, check_finite=False))
+            except np.linalg.LinAlgError:
+                return None
+        tri = nF == 1 and nR == 1
+        dtrmv = None
+        if tri:
+            from scipy.linalg.blas import dtrmv as _dtrmv
+            # Upper-triangular C-order X has the exact same memory layout as lower-triangular F-order X.T,
+            # so dtrmv(X.T, ..., lower=1, trans=1/0) applies X / X.T with zero copy.
+            dtrmv = _dtrmv
+        out = {"K0": np.array(K0, dtype=int), "P": P, "F": F, "X": X, "L": Lc, "comp": comp, "Na": Na,
+               "dtrtrs": dtrtrs, "dtrmv": dtrmv}
         memo[key] = out
         return out
 
-    def _sigma(self, lat, G):
+    def _sigma(self, lat, G, gr=False):
         """Sigma g: the part of g (nW, Nu) the agent has not seen (its information's span taken out on the past block)."""
         Na = lat["Na"]
-        gr = self._graph(lat)
+        if gr is False:
+            gr = self._graph(lat)
         if gr is not None:
-            from scipy.linalg import solve_triangular
             out = G.copy()
             out[gr["K0"], :Na] = 0.0                                        # pure-noise rows' channels: all seen
             if gr["P"] is None:
                 return out
-            P, F, X, Lc = gr["P"], gr["F"], gr["X"], gr["L"]
+            P, F, X, Lc, dtrtrs, dtrmv = gr["P"], gr["F"], gr["X"], gr["L"], gr["dtrtrs"], gr["dtrmv"]
             gP = G[P, :Na].T.ravel(); gF = G[F, :Na].T.ravel()             # time major (i, c); the step Na is not touched
             if gr["comp"]:
-                s = solve_triangular(Lc, gF - X @ gP, lower=True, check_finite=False)
-                s = solve_triangular(Lc, s, lower=True, trans="T", check_finite=False)
-                oP, oF = -(X.T @ s), s
+                XgP = dtrmv(X.T, gP, lower=1, trans=1) if dtrmv is not None else X @ gP
+                s, _ = dtrtrs(Lc, gF - XgP, lower=1, trans=0, overwrite_b=1)
+                s, _ = dtrtrs(Lc, s, lower=1, trans=1, overwrite_b=1)
+                XTs = dtrmv(X.T, s, lower=1, trans=0) if dtrmv is not None else X.T @ s
+                oP, oF = -XTs, s
             else:
-                v = solve_triangular(Lc, gP + X.T @ gF, lower=True, check_finite=False)
-                v = solve_triangular(Lc, v, lower=True, trans="T", check_finite=False)
-                oP, oF = gP - v, gF - X @ v
+                XTgF = dtrmv(X.T, gF, lower=1, trans=0) if dtrmv is not None else X.T @ gF
+                v, _ = dtrtrs(Lc, gP + XTgF, lower=1, trans=0, overwrite_b=1)
+                v, _ = dtrtrs(Lc, v, lower=1, trans=1, overwrite_b=1)
+                Xv = dtrmv(X.T, v, lower=1, trans=1) if dtrmv is not None else X @ v
+                oP, oF = gP - v, gF - Xv
             out[P, :Na] = oP.reshape(Na, P.size).T
             out[F, :Na] = oF.reshape(Na, F.size).T
             return out
@@ -735,7 +832,7 @@ class StationaryTilt:
         if th * mu_max >= 1.0:
             return float("inf"), float(th * mu_max)
         # the block Cholesky factor of I - theta Sigma K Sigma, the rows' s_i and the forward substitution as it goes
-        y_d, s_all, t1 = [], [], 0.0
+        y_d, s_all, d_all, t1 = [], [], [], 0.0
         Lprev = Yprev = None
         for k in range(nb):
             M = -th * D[k]
@@ -750,14 +847,16 @@ class StationaryTilt:
             if info != 0:
                 return float("inf"), float(th * mu_max)
             s += np.sum(np.tril(Lk, -1) ** 2, axis=1)
-            y_d.append(dg + s); s_all.append(s)
+            y_d.append(dg + s); s_all.append(s); d_all.append(np.diag(Lk).copy())
             rhs = KQ[off[k]:off[k + 1]] if k < 2 else np.zeros((Lk.shape[0], q))
             if k:
                 rhs = rhs - F @ Yprev
             Yprev = solve_triangular(Lk, rhs, lower=True, check_finite=False)
             t1 += float(np.sum(Yprev ** 2))
             Lprev = Lk
-        y_d = np.concatenate(y_d); s_all = np.concatenate(s_all)
+        y_d = np.concatenate(y_d); s_all = np.concatenate(s_all); d_all = np.concatenate(d_all)
         term1 = 0.5 * th * t1
-        term2 = float(np.sum(-np.log1p(-y_d) - y_d) + np.sum(s_all)) / (2.0 * th)
+        # Near breakdown (y_d -> 1), Lk_ii^2 = 1 - y_d avoids catastrophic cancellation or y_d rounding >= 1 in log1p(-y_d).
+        log_term = np.where(y_d < 0.5, -np.log1p(-np.minimum(y_d, 0.5)), -2.0 * np.log(np.maximum(d_all, 1e-300)))
+        term2 = float(np.sum(log_term - y_d) + np.sum(s_all)) / (2.0 * th)
         return term1 + term2, float(th * mu_max)

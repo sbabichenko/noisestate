@@ -50,6 +50,7 @@ from typing import Callable, List, Optional
 
 from functools import cached_property
 
+import math
 import threading
 
 import numpy as np
@@ -616,11 +617,21 @@ def _scratch(name: str, shape) -> np.ndarray:
     pool = getattr(_SCRATCH, "pool", None)
     if pool is None:
         pool = _SCRATCH.pool = {}
-    n = int(np.prod(shape))
+    n = math.prod(shape)
     buf = pool.get(name)
     if buf is None or buf.size < n:
         buf = pool[name] = np.empty(n)
     return buf[:n].reshape(shape)
+
+
+def clear_scratch() -> None:
+    """Release the thread's scratch buffers (called by grid_cache.clear())."""
+    pool = getattr(_SCRATCH, "pool", None)
+    if pool is not None:
+        pool.clear()
+    owner = getattr(_SCRATCH, "owner", None)
+    if owner is not None:
+        owner.clear()
 
 
 def _scratch_owner() -> dict:
@@ -671,7 +682,8 @@ class Factors:
 
     def __init__(self, factors, nq: int):
         parts, n = [], 0
-        self.at = np.empty(nq + 1, dtype=np.intp)
+        dt_at = np.int32 if nq < 2**31 - 1 else np.intp
+        self.at = np.empty(nq + 1, dtype=dt_at)
         mask = np.ones(nq + 1, dtype=bool)
         for pc, sel, Rt, Rx in factors:
             X = np.ascontiguousarray(np.concatenate([Rt, Rx], axis=1))
@@ -688,10 +700,19 @@ class Factors:
         self.n = n
         shapes = {(pc.nt, pc.na) for pc, *_ in parts}
         self._stacked = None
+        self._rx_t = None
         if len(shapes) == 1:
             nt, na = shapes.pop()
             Rt_all = np.concatenate([p[2] for p in parts] + [np.zeros((1, nt))])
-            Rx_all = np.concatenate([p[3] for p in parts] + [np.zeros((1, na))])
+            # Store age rows transposed (na, n + 1) C-ordered so age_columns() is a zero-copy view
+            # for _distinct and _factor_sum gathers along axis=1 (contiguous rows), avoiding a duplicate
+            # (n + 1, na) copy (31.5 MiB on high-precision wedge solves).
+            Rx_T = np.empty((na, n + 1))
+            for _, _, _, Rx, s in parts:
+                Rx_T[:, s:s + len(Rx)] = Rx.T
+            Rx_T[:, n] = 0.0
+            Rx_all = Rx_T.T
+            self._rx_t = Rx_T
             self.entries = [(pc, sel, Rt_all[s:s + len(Rt)], Rx_all[s:s + len(Rt)], s) for pc, sel, Rt, _, s in parts]
             self._stacked = (Rt_all, Rx_all)
         else:
@@ -703,10 +724,8 @@ class Factors:
         return self._stacked
 
     def age_columns(self) -> np.ndarray:
-        """The distinct points' age rows as columns, (na, n), made once (pieces of one shape)."""
-        if "_age_columns" not in self.__dict__:
-            self._age_columns = np.ascontiguousarray(self._stacked[1][:self.n].T)
-        return self._age_columns
+        """The distinct points' age rows as columns, (na, n), a zero-copy view of the stacked age array."""
+        return self._rx_t[:, :self.n]
 
     def __iter__(self):
         for pc, sel, Rt, Rx, s in self.entries:
@@ -811,15 +830,29 @@ class LinePath:
             RxT = factors.age_columns()
             budget = max(1, (1 << 19) // (na * m))                 # points a sum takes at once: the buffer about 4 MB
             e, E = 0, len(factors.entries)
-            while e < E:                                          # consecutive pieces while they fit (at least one)
-                s0 = factors.entries[e][4]; f = e + 1
+            while e < E:                                          # consecutive pieces while they fit (or slices of a big piece)
+                pc, sel, Rt, Rx, start = factors.entries[e]
+                if len(Rt) > budget:
+                    KB = K[pc.offset:pc.offset + pc.n].reshape(pc.nt, na * m)
+                    KBT = KB.T
+                    for p0 in range(0, len(Rt), budget):
+                        p1 = min(len(Rt), p0 + budget)
+                        ln = p1 - p0
+                        AT = _scratch("through", (na * m, ln))
+                        np.matmul(KBT, Rt[p0:p1].T, out=AT)
+                        q0, q1 = start + p0, start + p1
+                        U[q0:q1] = np.einsum("jq,jcq->cq", RxT[:, q0:q1], AT.reshape(na, m, ln),
+                                             out=_scratch("through_sum", (m, ln))).T
+                    e += 1
+                    continue
+                s0 = start; f = e + 1
                 while f < E and factors.entries[f][4] + len(factors.entries[f][2]) - s0 <= budget:
                     f += 1
                 s1 = factors.entries[f - 1][4] + len(factors.entries[f - 1][2])
                 AT = _scratch("through", (na * m, s1 - s0))
-                for pc, sel, Rt, Rx, start in factors.entries[e:f]:
+                for pc, sel, Rt, Rx, st in factors.entries[e:f]:
                     KB = K[pc.offset:pc.offset + pc.n].reshape(pc.nt, na * m)
-                    np.matmul(KB.T, Rt.T, out=AT[:, start - s0:start - s0 + len(Rt)])
+                    np.matmul(KB.T, Rt.T, out=AT[:, st - s0:st - s0 + len(Rt)])
                 U[s0:s1] = np.einsum("jq,jcq->cq", RxT[:, s0:s1], AT.reshape(na, m, s1 - s0),
                                      out=_scratch("through_sum", (m, s1 - s0))).T
                 e = f
@@ -850,7 +883,8 @@ class LinePath:
         if "_layout" not in self.__dict__:
             nq = len(self.rows)
             dt = np.int32 if max(nq, self.If.n + 1) < 2**31 - 1 else np.int64
-            self._layout = (self.If.at[:nq].astype(dt), self.R.indptr.astype(dt), self.If.n + 1)
+            at_idx = self.If.at[:nq] if self.If.at.dtype == dt else self.If.at[:nq].astype(dt)
+            self._layout = (at_idx, self.R.indptr.astype(dt), self.If.n + 1)
         return self._layout
 
     def read_known(self, kernel: np.ndarray) -> np.ndarray:
@@ -930,9 +964,10 @@ class LinePath:
         brk = np.ones(pts.size, dtype=bool); brk[1:] = (k[1:] != k[:-1]) | (o[1:] != o[:-1])
         first = np.flatnonzero(brk)
         n = np.diff(np.append(first, pts.size))
-        seg = np.full((first.size, int(n.max()) if n.size else 0), nq, dtype=np.int64)
+        dt_i = np.int32 if max(nq + 1, self.n_out, self.N) < 2**31 - 1 else np.int64
+        seg = np.full((first.size, int(n.max()) if n.size else 0), nq, dtype=dt_i)
         seg[np.repeat(np.arange(first.size), n), np.arange(pts.size) - np.repeat(first, n)] = pts
-        seg_k, seg_off = k[first], o[first]
+        seg_k, seg_off = k[first].astype(dt_i), o[first].astype(dt_i)
         kseg = np.searchsorted(seg_k, np.arange(self.n_out + 1))
         return Rt, Rx, at, seg, seg_k, seg_off, kseg, nt, na
 
@@ -1007,11 +1042,13 @@ class LinePath:
             dP = dz[np.minimum(P - i0, i1 - i0)]                 # the padding (nq) is past i1
             A = at[P]                                            # the points' stacked rows
             # the products' operands and result in work buffers (_scratch): the same operations as
-            # matmul((Rt[A] * dP).transpose(0, 2, 1), Rx[A]), without their temporaries
+            # matmul((Rt[A] * dP).transpose(0, 2, 1), Rx[A]), without their temporaries.  Rx is held as Rx_T.T
+            # (Fortran-ordered), so gathering Rx.T along axis=1 reads contiguous rows of Rx_T.
             RtA = np.take(Rt, A, axis=0, out=_scratch("sum_t", A.shape + (nt,)), mode="clip")      # "clip": no bounds
             np.multiply(RtA, dP[:, :, None], out=RtA)                                                 # copy (A is in range)
-            RxA = np.take(Rx, A, axis=0, out=_scratch("sum_x", A.shape + (na,)), mode="clip")
-            blocks = np.matmul(RtA.transpose(0, 2, 1), RxA, out=_scratch("sum_b", (b - a, nt, na))).reshape(-1, w)
+            RxTA = np.take(Rx.T, A, axis=1, out=_scratch("sum_x", (na,) + A.shape), mode="clip")
+            blocks = np.matmul(RtA.transpose(0, 2, 1), RxTA.transpose(1, 2, 0),
+                               out=_scratch("sum_b", (b - a, nt, na))).reshape(-1, w)
             if tile:
                 # pieces tile the nodes in blocks of w: scatter whole blocks, (node, piece) indices only
                 pix = seg_off[a:b] // w - c0 // w; rix = seg_k[a:b] - lo
