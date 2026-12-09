@@ -10,6 +10,7 @@ is solved: the engine, the grid, the tolerances, the settings.  solve() lays the
 model's own, builds the engine (noisestate.engines) and returns one Result.
 """
 import dataclasses
+import os
 
 from .spec import Model, load, as_model
 from .numerics import Numerics
@@ -138,6 +139,9 @@ def _solve_by_continuation(model, continue_from, *, start_from=None, start_polic
         own_tol = model.numerics.tol
     inner = {**kw, "diagnostics": False, "tol": max(float(own_tol or 0.0), CONTINUATION_TOL)}
     ok = lambda r: r.status in ("converged", "near tolerance")
+    verbose = bool(kw.get("verbose", False))
+    if verbose:
+        print(f"continuation t = 0 ({', '.join(f'{k}={v:g}' for k, v in a.items())})")
     res = solve(at(0.0), start_from=start_from, start_policy=start_policy, **inner)
     path = [(0.0, res.status)]
     if not ok(res):
@@ -151,14 +155,21 @@ def _solve_by_continuation(model, continue_from, *, start_from=None, start_polic
             w = (nxt - t) / (t - prev[0])
             start = {n: good.maps[n] + w * (good.maps[n] - prev[1][n]) for n in good.maps}
         last = nxt >= 1.0 - 1e-12
+        if verbose:
+            pnow = ", ".join(f"{k}={a[k] + nxt * (b[k] - a[k]):g}" for k in a)
+            print(f"continuation t = {nxt:g} ({pnow})")
         trial = solve(at(nxt), start_from=start, **(kw if last else inner))
         if not ok(trial) and prev is not None:          # the secant overshot: the last point itself
+            if verbose:
+                print(f"continuation t = {nxt:g}: secant start did not settle, retrying from last point")
             trial = solve(at(nxt), start_from=good.maps, **(kw if last else inner))
         path.append((round(nxt, 6), trial.status))
         if ok(trial):
             prev, t, good, step = (t, good.maps), nxt, trial, min(0.25, step * 1.5)
         elif step > 1.0 / 1024:
             step /= 2.0
+            if verbose:
+                print(f"continuation t = {nxt:g}: halving step to {step:g}")
         else:                                           # stalled: the last attempt, not converged, with its path
             trial.continued = path
             return trial
@@ -266,7 +277,7 @@ def load_result(path: str, **solve_kw) -> Result:
     Every reader (res.kernel, res.response, res.strategy, ...) then works as on the original.  solve_kw go to
     solve() (diagnostics=False skips the checks, e.g.)."""
     import numpy as np
-    payload = read_json(path) if isinstance(path, str) else path
+    payload = read_json(os.fspath(path)) if isinstance(path, (str, os.PathLike)) else path
     missing = [k for k in ("model", "numerics", "maps") if k not in payload]
     if missing:
         raise ValueError(f"{path}: not a saved result (no {missing}); save one with res.save(path)")

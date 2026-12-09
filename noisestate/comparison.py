@@ -88,6 +88,11 @@ class ScenarioResult:
         return out
 
 
+    def __repr__(self) -> str:
+        st = "ok" if self.converged else "not converged"
+        return f"<ScenarioResult {self.name!r}: total_cost={self.total_cost:.6g}, {st}, {self.evaluations} evals>"
+
+
 class ComparisonResult:
     """Results for named scenarios with changes measured against one baseline."""
 
@@ -153,6 +158,9 @@ class ComparisonResult:
     def __str__(self) -> str:
         return self.summary()
 
+    def __repr__(self) -> str:
+        return self.summary()
+
 
 def compare(models: Mapping[str, object], *, baseline: Optional[str] = None, numerics=None,
             stability: bool = False, adjustment: float = 0.5, **options) -> ComparisonResult:
@@ -185,8 +193,10 @@ def compare(models: Mapping[str, object], *, baseline: Optional[str] = None, num
         here = (tuple(a.name for a in model.agents), model.horizon.kind,
                 float(model.horizon.discount), model.horizon.window, model.horizon.T)
         if here != signature:
-            raise ValueError(f"compare(): scenario {name!r} has incompatible agents or horizon; "
-                             "cost comparisons require the same agents, kind, discount and window")
+            fields_ = ("agents", "horizon kind", "discount", "window", "T")
+            diffs = [f"{lbl} ({a!r} vs {b!r})" for lbl, a, b in zip(fields_, signature, here) if a != b]
+            raise ValueError(f"compare(): scenario {name!r} is incompatible with baseline {baseline!r}: "
+                             + ", ".join(diffs) + " differ")
 
     solved = {}
     expected_cost_kind = None
@@ -197,6 +207,6 @@ def compare(models: Mapping[str, object], *, baseline: Optional[str] = None, num
         elif result.cost_kind != expected_cost_kind:
             raise ValueError(f"compare(): scenario {name!r} has incompatible cost convention {result.cost_kind!r}")
         if stability:
-            result.stability()
+            result.stability(adjustment=adjustment)
         solved[name] = (model, result)
     return ComparisonResult(solved, baseline, adjustment)

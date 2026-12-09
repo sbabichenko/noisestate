@@ -17,6 +17,7 @@ moderate change, a few best responses from the answer.
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, Mapping, Optional
@@ -33,8 +34,8 @@ from .spec import as_model
 def _past_block(old, past: Past) -> dict:
     """The horizon.past block recording where the past came from: the old model file, its dict (a result's
     model inlined), or the initial shocks."""
-    if isinstance(old, str):
-        return {"model": old}
+    if isinstance(old, (str, os.PathLike)):
+        return {"model": os.fspath(old)}
     if isinstance(old, (list, tuple)):
         return {"initial": [sh if isinstance(sh, dict) else sh.to_dict() for sh in old]}
     if isinstance(old, Model):
@@ -66,6 +67,10 @@ class MarchPoint:
     monitor: str
     unknowns: int = 0
     polish: Optional[int] = None        # the polish pass's evaluations, on the last row only
+
+    def __repr__(self) -> str:
+        worst = max(self.gap.values()) if self.gap else 0.0
+        return f"<MarchPoint T={self.T:g} gap={worst:.2e} ({self.evaluations} evals, {self.seconds:.2f}s)>"
 
     def to_dict(self) -> dict:
         out = {"T": self.T, "gap": dict(self.gap), "evaluations": self.evaluations,
@@ -360,6 +365,9 @@ def transition(old, new, T: Optional[float] = None, numerics=None, continuation=
     if T is None and (continuation == "end" or continuation is None):
         raise ValueError("transition(settle=) needs a stationary continuation: the march measures the rules against it")
     num = Numerics.of(numerics)
+    grid = {k: solve_kw.pop(k) for k in list(solve_kw) if k in Numerics.field_names()}
+    if grid:
+        num = num.merged(Numerics.of(grid))
     if T is not None:
         if step is not None or max_window is not None:
             raise ValueError("step and max_window belong to the march: transition(old, new, settle=...)")

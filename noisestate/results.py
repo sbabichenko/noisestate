@@ -156,7 +156,8 @@ class Diagnostics:
             ok = r["ok"]
             if root in emitted and emitted[root] is False:
                 continue                                  # one failing row fails the root
-            emitted[root] = ok if root not in emitted or ok is False else emitted[root]
+            if root not in emitted or ok is False or (ok is None and emitted[root] is True):
+                emitted[root] = ok                        # precedence: False > None > True
         supported = res.supported_checks()
         skipped_off = res.solve_kw.get("diagnostics") is False
         out = {}
@@ -911,8 +912,10 @@ class Result:
             if not (here and there) or here.get("min") is None or there.get("min") is None:
                 continue
             if here["min"] < 0:
+                shrinking = bool(fine.converged and (there["min"] >= -self.settings.second_order_tol
+                                                     or there["min"] > 0.9 * here["min"]))
                 curvature[name] = {"min": float(here["min"]), "fine_min": float(there["min"]),
-                                   "nodes": n1, "shrinking": bool(there["min"] > here["min"])}
+                                   "nodes": n1, "shrinking": shrinking}
         out = Refinement(coarse=self, fine=fine, nodes=n1, cost_change=float(cost_change),
                          kernel_change=float(kernel_change), converged=bool(fine.converged),
                          resolved=rep["resolved"], curvature=curvature)
@@ -1013,8 +1016,8 @@ class Result:
             # required by publication (Policy.PUBLICATION's `window cost`): the costs' own truncation, MEASURED by a
             # solve on a longer window (check_window; require_ok runs it); without it the check is SKIPPED, not passed
             wc = getattr(self, "window_check", None)
-            if wc is None and self.costs and all(a in grows for a in self.costs):
-                row("window cost", 0.0, self.WINDOW_COST_TOL, True, "")      # every cost is the window's: nothing to bound
+            if wc is None and self.costs and all(a in grows for a in self.costs) and tail <= 1e-4:
+                row("window cost", 0.0, self.WINDOW_COST_TOL, True, "")      # flat random-walk costs: nothing to bound
             elif wc is not None:
                 row("window cost", wc.cost_change, self.WINDOW_COST_TOL, bool(wc.ok),
                     f"WINDOW TOO SHORT FOR THE COSTS (a window of {wc.window:g} moves "
@@ -1147,7 +1150,8 @@ class Result:
             threshold = d["threshold"]
             measure = (f"{value:.2e}" if isinstance(value, (int, float)) else str(value))
             limit = (f"{threshold:.2e}" if isinstance(threshold, (int, float)) else str(threshold))
-            lines.append(f"  FAIL  {d['name']:<20} {measure}" + (f" > {limit}" if threshold is not None else ""))
+            op = "<" if d["name"].startswith("second_order") else ">"
+            lines.append(f"  FAIL  {d['name']:<20} {measure}" + (f" {op} {limit}" if threshold is not None else ""))
             if detailed:
                 lines.extend((f"        meaning: {d['meaning']}", f"        action: {d['action'] or 'inspect the diagnostic details'}",
                               f"        detail: {d['flag']}"))
@@ -1259,7 +1263,9 @@ class Result:
         if untied and model.ties:
             d = model.to_dict(); d["ties"] = []
             model = Model.from_dict(d)
-        S = self._make_solver(model)
+            S = self._make_solver(model)
+        else:
+            S = self._solver()
         maps = {a.name: np.array(self.maps[a.name], copy=True) for a in model.agents}
         z0 = S.pack(maps)
         F0 = S.pack(S.response_map(S.unpack(z0)))
@@ -1295,13 +1301,17 @@ class Result:
             if method != "arnoldi":
                 steps = min(self.STABILITY_FALLBACK, max_evaluations - count[0]); cap[0] = count[0] + steps
                 # The first product is already paid for, including when no budget remains.
-                lam = np.linalg.norm(Jv) / np.linalg.norm(v)
-                v = Jv / np.linalg.norm(Jv)
+                nv = float(np.linalg.norm(v)); nw = float(np.linalg.norm(Jv))
+                rq = float(np.dot(v, Jv)) / max(nv * nv, 1e-300)
+                lam = rq if nw > 0 and float(np.linalg.norm(Jv - rq * v)) <= 0.1 * nw else nw / nv
+                v = Jv / nw
                 for _ in range(steps):
-                    w = matvec(v); nw = np.linalg.norm(w)
-                    lam = nw / np.linalg.norm(v)
+                    w = matvec(v); nw = float(np.linalg.norm(w))
                     if nw == 0:
+                        lam = 0.0
                         break
+                    rq = float(np.dot(v, w))                         # ||v|| == 1: signed Rayleigh quotient preserves negative real modes
+                    lam = rq if float(np.linalg.norm(w - rq * v)) <= 0.1 * nw else nw
                     v = w / nw
                 vals = np.array([lam])
         radius = float(np.max(np.abs(vals)))
@@ -1605,7 +1615,7 @@ def _stationary_projection(res, agent, K: np.ndarray) -> np.ndarray:
     a = next((x for x in res.model.agents if x.name == agent), None)
     if a is None:
         raise NameNotFound(unknown("agent", agent, [x.name for x in res.model.agents]))
-    S = res._make_solver(res.model); Z = res.world; nW = S.c.nW
+    S = res._solver(); Z = res.world; nW = S.c.nW
     K = np.asarray(K, dtype=float)
     g = S._project(a, Z, np.repeat(K[None], len(a.controls), axis=0))
     rows, inst = S._seen_rows(a, Z, set())
@@ -1703,12 +1713,25 @@ class TriangleResult(_DeviationWorlds, Result):
         a = next((x for x in self.model.agents if x.name == agent), None)
         if a is None:
             raise NameNotFound(unknown("agent", agent, [x.name for x in self.model.agents]))
-        solver = self._make_solver(self.model)
+        solver = self._solver()
         if not hasattr(solver, "maps_from_world"):
             raise NotImplementedError(f"estimates need the spectral finite engine, not {type(solver).__name__}")
         from .finite_free import reconstruction
         K = np.repeat(np.asarray(K)[None], len(a.controls), axis=0)       # one copy per control: the projection's shape
         return reconstruction(solver, a, self.world, solver.maps_from_world(a, self.world, K))[0]
+
+    def belief_error(self, agent: str, name: str) -> np.ndarray:
+        """The variance of `agent`'s estimation error of the quantity `name` (a state, control or definition)
+        at every time node res.times: the quantity's kernel minus its projection on the agent's seen rows (one
+        weighted least-squares Gram per date), integrated over the shocks alive."""
+        agent = _nm(agent); name = _nm(name)
+        a = next((x for x in self.model.agents if x.name == agent), None)
+        if a is None:
+            raise NameNotFound(unknown("agent", agent, [x.name for x in self.model.agents]))
+        solver = self._solver()
+        if not hasattr(solver, "belief_error"):
+            raise NotImplementedError(f"belief_error needs the spectral finite engine, not {type(solver).__name__}")
+        return solver.belief_error(a, name, self.world)
 
     def _seed_response(self, K, names):
         return SeedResponse2(self.grid, K, names)
@@ -1865,15 +1888,6 @@ class TransitionResult(TriangleResult):
     def new_flows(self) -> Dict[str, float]:
         """The new regime's stationary flow losses per agent (the continuation's; empty when the game ends at T)."""
         return {k: float(v) for k, v in self.continuation.costs.items()} if self.continuation is not None else {}
-
-    def belief_error(self, agent: str, name: str) -> np.ndarray:
-        """The variance of `agent`'s estimation error of the quantity `name` (a state, control or definition)
-        at every time node res.times: the quantity's kernel minus its projection on the agent's seen rows (one
-        weighted least-squares Gram per date), integrated over the shocks alive."""
-        a = next((x for x in self.model.agents if x.name == agent), None)
-        if a is None:
-            raise NameNotFound(unknown("agent", agent, [x.name for x in self.model.agents]))
-        return self._make_solver(self.model).belief_error(a, name, self.world)
 
     def grid_summary(self) -> dict:
         out = super().grid_summary(); out["kind"] = "transition"

@@ -309,7 +309,11 @@ def Game(states, agents, *, T=None, window=None, discount=0.0, horizon=None, def
     if horizon is None:
         horizon = Finite(T=T, discount=discount) if T is not None else Stationary(window=window, discount=discount)
     if nodes is not None:
-        numerics = dict(numerics or {}, nodes=nodes)
+        from .numerics import Numerics
+        numerics = Numerics.of(numerics).merged(Numerics(nodes=nodes)).to_dict()
+    elif numerics is not None and not isinstance(numerics, dict):
+        from .numerics import Numerics
+        numerics = Numerics.of(numerics).to_dict()
     states = [states] if isinstance(states, State) else _flat(states)
     agents = [agents] if isinstance(agents, Agent) else list(agents)
     definitions = None if definitions is None else _flat(definitions)
@@ -536,7 +540,7 @@ class State(Quantity):
 
     def __new__(cls, name: str, n: Optional[int] = None, *, initial=None):
         if n is not None:                       # State("X", 3): a vector of states X0, X1, X2
-            init = list(initial) if initial is not None and not _is_number(initial) else [initial] * n
+            init = list(initial) if initial is not None and not _scalar(initial) else [initial] * n
             return Vec(State(f"{name}{i}", initial=init[i]) for i in range(n))
         return super().__new__(cls)
 
@@ -935,6 +939,11 @@ class Differential:
 
     __rmul__ = __mul__
 
+    def __truediv__(self, k):
+        if not _scalar(k):
+            return NotImplemented
+        return Differential(self.drift / k, self.noise / k)
+
     def combined(self) -> Linear:
         """The drift and the noise as one linear expression, the form a State and a Signal store."""
         return self.drift + self.noise
@@ -1121,7 +1130,13 @@ class Agent:
         if self.myopic:
             block["myopic"] = True
         if self.integrals:
-            block["integrals"] = [[t[0] if _is_number(t[0]) else str(t[0])] + [str(x) for x in t[1:]] for t in self.integrals]
+            def _int_item(x):
+                if isinstance(x, (Quantity, Shock)):
+                    return x.name
+                if isinstance(x, Coef):
+                    return _coef_str(x)
+                return x if _is_number(x) else str(x)
+            block["integrals"] = [[_int_item(t[0])] + [_int_item(x) for x in t[1:]] for t in self.integrals]
         if not (_is_number(self.risk_aversion) and self.risk_aversion == 0):
             block["risk_aversion"] = _coef_str(self.risk_aversion)
         if self.monitors:
@@ -1179,13 +1194,22 @@ class Finite(_Horizon):
 
 
 class Transition(_Horizon):
-    """A transition on [0, T] from `past` (a stationary Model, its dict, a path, or a list of initial shocks
-    {name, loads, rows}) continued by "stationary" (the new model's equilibrium, on the past's window) or "end"."""
+    """A transition on [0, T] (or found by a settle march when `settle` is given) from `past` (a stationary Model,
+    its dict, a path, or a list of initial shocks {name, loads, rows}) continued by "stationary" (the new model's
+    equilibrium, on the past's window) or "end"."""
     kind = "transition"
     LENGTHS = ("T",)
 
-    def __init__(self, T: float = 1.0, past=None, continuation: str = "stationary", discount=0.0):
-        self.T = T; self.discount = discount
+    def __init__(self, T: Optional[float] = None, past=None, continuation: str = "stationary", discount=0.0,
+                 settle: Optional[float] = None):
+        if T is None and settle is None:
+            T = 1.0
+        if T is not None and settle is not None:
+            raise ValueError("Transition(): give T or settle, not both")
+        if T is not None:
+            self.T = T
+        self.settle = settle
+        self.discount = discount
         if past is None:
             raise ValueError("Transition(): a past is required (a stationary Model, a path, or a list of initial shocks)")
         self.past = past; self.continuation = continuation
@@ -1199,7 +1223,12 @@ class Transition(_Horizon):
                                  for sh in past]}
         else:
             block = {"model": past}
-        return {**super().compile(), "past": block, "continuation": self.continuation}
+        out = {"kind": self.kind, "discount": _coef_str(self.discount), "past": block, "continuation": self.continuation}
+        if hasattr(self, "T"):
+            out["T"] = _coef_str(self.T)
+        if self.settle is not None:
+            out["settle"] = _coef_str(self.settle)
+        return out
 
 
 # ------------------------------------------------------------------------------------------- the compiler
@@ -1288,7 +1317,18 @@ class _Walk:
             if a.terminal is not None:
                 self.quad(a.terminal)
             self.coef(a.risk_aversion)
-        self.coef(horizon.extent); self.coef(horizon.discount)
+            for term in (a.integrals or ()):
+                self.coef(term[0])
+                for item in term[1:]:
+                    if isinstance(item, Shock):
+                        self.shocks.setdefault(item.name, item)
+                    elif isinstance(item, Definition):
+                        self._reach([item])
+        if hasattr(horizon, horizon.LENGTHS[0]):
+            self.coef(horizon.extent)
+        if getattr(horizon, "settle", None) is not None:
+            self.coef(horizon.settle)
+        self.coef(horizon.discount)
         if isinstance(horizon, Transition):
             if isinstance(horizon.past, (list, tuple)):
                 for sh in horizon.past:

@@ -107,8 +107,29 @@ class Sweep(list):
         agents = list(self[0].result.costs) if self else []
         return {a: np.array([p.result.costs.get(a, np.nan) for p in self], dtype=float) for a in agents}
 
+    @property
+    def residuals(self) -> np.ndarray:
+        return np.array([p.result.residual for p in self], dtype=float)
+
+    @property
+    def entropic_costs(self) -> dict:
+        agents = list(self[0].result.entropic_costs) if (self and getattr(self[0].result, "entropic_costs", None)) else []
+        return {a: np.array([p.result.entropic_costs.get(a, np.nan) for p in self], dtype=float) for a in agents}
+
     def to_dict(self) -> list:
         return [p.to_dict() for p in self]
+
+    def save(self, path) -> None:
+        """Write the sweep points as JSON (the format `noisestate plot-sweep` reads)."""
+        import json, os
+        with open(os.fspath(path), "w") as fh:
+            json.dump(self.to_dict(), fh)
+
+    def plot(self, path=None):
+        """Plot costs, residuals, strategy changes and runtime across the sweep; saves when `path` is given."""
+        import os
+        from .plotting import plot_sweep_payload
+        return plot_sweep_payload(self.to_dict(), None if path is None else os.fspath(path))
 
     def table(self) -> str:
         """One row per point: the value, the status, the evaluations and seconds, each agent's cost, a jump flag."""
@@ -147,8 +168,13 @@ def sweep(model: Union[str, dict, Model], param: str, values: Iterable[float], n
     model's past is solved once and shared by every point (past= gives it); its continuation, the new model's
     stationary equilibrium, is solved at each point."""
     base = _load_dict(model)
+    param = getattr(param, "name", param)
     if param not in HORIZON_LENGTHS and param not in (base.get("params") or {}):
-        raise ValueError(f"{param!r} is not a parameter of the model (params: {sorted((base.get('params') or {}))}; "
+        from .names import nearest
+        params_list = sorted((base.get("params") or {}))
+        hint = nearest(str(param), params_list + list(HORIZON_LENGTHS))
+        did = f"; did you mean {hint!r}?" if hint else ""
+        raise ValueError(f"{param!r} is not a parameter of the model{did} (params: {params_list}; "
                          "'horizon.window' sweeps the lag window L, 'horizon.T' the terminal time)")
     grid = {k: options.pop(k) for k in list(options) if k in Numerics.field_names()}
     if grid:

@@ -38,7 +38,10 @@ def _path(path):
 def _past(past):
     """Name the past the transition starts from: a model file, or the prior it carries."""
     if isinstance(past, dict) and set(past) == {'model'}:
-        return _path(past['model'])
+        m = past['model']
+        if isinstance(m, dict):
+            return m.get('name') or 'inline model'
+        return _path(m)
     if isinstance(past, dict) and set(past) == {'initial'}:
         return '; '.join(f'{p.get("name", "prior")} loads {_inline(p.get("loads", {}))} '
                          f'into {_inline(p.get("rows", {}))}' for p in past['initial'])
@@ -49,21 +52,36 @@ def _pieces(model):
     """The model's equations as the file writes them (model.to_equations(), the one renderer), with the
     resolved horizon and notes."""
     hz = model.horizon
-    span = f'{"lag window" if hz.kind == "stationary" else "T"} {hz.extent:g}'
+    if hz.extent_known:
+        span = f'{"lag window" if hz.kind == "stationary" else "T"} {hz.extent:g}'
+    else:
+        span = f'settle {hz.settle:g}'
     eq = model.to_equations()
 
     def text(v):
-        return v["d"] if isinstance(v, dict) else v
+        if isinstance(v, dict):
+            if "level" in v:
+                return f'level {v["level"]}' + (' (filtered)' if v.get("filter") else '')
+            return v["d"]
+        return v
     agents = []
     for agent in model.agents:
         observes = eq["agents"][agent.name]["observes"]
-        if not isinstance(observes, dict) or "d" in observes:
+        if not isinstance(observes, dict) or "d" in observes or "level" in observes:
             observes = {agent.signals[0].name: observes}
+        obs_lines = []
+        for row in agent.signals:
+            val = observes[row.name]
+            if isinstance(val, dict) and "level" in val:
+                obs_lines.append((f'{row.name} = {text(val)}', row.delay))
+            else:
+                obs_lines.append((f'd{row.name} = {text(val)}', row.delay))
+        for u in getattr(agent, "instant", ()) or ():
+            obs_lines.append((f'{u} = level {u} (instant)', 0.0))
         agents.append(dict(
             name=agent.name, controls=list(agent.controls), loss=eq["agents"][agent.name]["loss"],
             terminal=eq["agents"][agent.name].get("terminal"), monitors=list(agent.monitors),
-            signals=list(zip(_align([f'd{row.name} = {text(observes[row.name])}' for row in agent.signals]),
-                             [row.delay for row in agent.signals]))))
+            signals=list(zip(_align([s for s, _ in obs_lines]), [d for _, d in obs_lines]))))
     return dict(
         name=model.name,
         horizon=f'{hz.kind}, {span}, discount {hz.discount:g}',
@@ -205,7 +223,9 @@ def _html(p):
         signals = '<br>'.join(
             _mono(equation) + (f'<span style="{DIM}">&nbsp; observed with delay {delay:g}</span>' if delay else '')
             for equation, delay in agent['signals']) or f'<span style="{DIM}">nothing (no signal rows)</span>'
-        body += (f'<tr><td style="{CELL}">{escape(agent["name"])}</td>'
+        body += (f'<tr><td style="{CELL}">{escape(agent["name"])}'
+                 + (f'<br><span style="{DIM}">privy to: {", ".join(escape(m) for m in agent["monitors"])}</span>' if agent["monitors"] else '')
+                 + f'</td>'
                  f'<td style="{CELL}">{" ".join(_mono(c) for c in agent["controls"])}</td>'
                  f'<td style="{CELL}">{signals}</td>'
                  f'<td style="{CELL}">{_mono(agent["loss"])}'

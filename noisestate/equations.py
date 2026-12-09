@@ -282,7 +282,8 @@ def to_grammar(d: dict) -> dict:
         obs = spec.get("observes")
         if obs is None:
             raise ValueError(f"{where}: observes is required (what the agent sees)")
-        if isinstance(obs, dict) and not ("d" in obs and len(set(obs) - {"d", "delay"}) == 0):
+        if isinstance(obs, dict) and not (("d" in obs and len(set(obs) - {"d", "delay"}) == 0)
+                                          or ("level" in obs and len(set(obs) - {"level", "filter"}) == 0)):
             signals = [signal(k, v) for k, v in obs.items()]
         elif isinstance(obs, list):
             signals = [signal(f"y{i + 1}", v) for i, v in enumerate(obs)]

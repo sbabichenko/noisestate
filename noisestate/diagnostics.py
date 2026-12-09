@@ -242,6 +242,10 @@ class Stability:
         true or false regardless of whether the point is a verified equilibrium."""
         return self.radius < 1.0
 
+    def __repr__(self) -> str:
+        ver = f"verified, {self.full_response}" if self.verified else "unverified"
+        return f"<Stability radius={self.radius:.4g} ({'stable' if self.stable else 'unstable'}), {ver}, {self.method}>"
+
     def to_dict(self) -> dict:
         return {"radius": self.radius, "eigenvalues": [[z.real, z.imag] for z in self.eigenvalues],
                 "method": self.method, "stable": self.stable,
@@ -334,6 +338,9 @@ class WindowCheck:
     ok: bool
     longer: object = None               # the longer window's Result, in full
 
+    def __repr__(self) -> str:
+        return f"<WindowCheck window={self.window:g} cost_change={self.cost_change:.2e} {'ok' if self.ok else 'failed'}>"
+
     def to_dict(self) -> dict:
         return {"window": self.window, "cost_change": self.cost_change, "worst": self.worst,
                 "excluded": list(self.excluded), "converged": self.converged, "ok": self.ok}
@@ -361,6 +368,10 @@ class Refinement:
     converged: bool
     resolved: Optional[bool]            # None where no verdict follows (the cell engine is first order)
     curvature: Mapping[str, dict]       # per agent, only where the coarse grid saw a negative one
+
+    def __repr__(self) -> str:
+        status = "resolved" if self.resolved is True else ("unresolved" if self.resolved is False else "unjudged")
+        return f"<Refinement nodes={self.nodes} cost_change={self.cost_change:.2e} kernel_change={self.kernel_change:.2e} ({status})>"
 
     def to_dict(self) -> dict:
         out = {"nodes": self.nodes, "converged": self.converged, "cost_change": self.cost_change,

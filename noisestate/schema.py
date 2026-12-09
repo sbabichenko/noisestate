@@ -37,7 +37,14 @@ _SHOCK = {"type": "object", "additionalProperties": False, "required": ["name"],
 def _settings_schema() -> dict:
     props = {}
     for f in fields(Settings):
-        props[f.name] = {"type": "integer" if f.type == "int" else "number"}
+        if isinstance(f.default, str):
+            props[f.name] = {"type": "string"}
+        elif isinstance(f.default, bool):
+            props[f.name] = {"type": "boolean"}
+        elif isinstance(f.default, int):
+            props[f.name] = {"type": "integer"}
+        else:
+            props[f.name] = {"type": "number"}
     return {"type": "object", "additionalProperties": False, "properties": props,
             "description": "the tuning constants (noisestate.Settings): the fields that differ from the defaults"}
 

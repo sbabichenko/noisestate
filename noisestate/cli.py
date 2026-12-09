@@ -132,6 +132,8 @@ def main(argv=None) -> int:
     s.add_argument("--T", type=float, dest="T", metavar="T", help="override horizon.T, the terminal time "
                    "(finite and transition models; a stationary model has none -- use --window)")
     s.add_argument("--param", action="append", default=[], help="override a parameter, k=v (repeatable)")
+    s.add_argument("--continue-from", action="append", default=[], metavar="k=v",
+                   help="continue in parameter(s) from k=v to the model's value (repeatable; solve(..., continue_from=...))")
     s.add_argument("--tol", type=float, default=None, help="fixed-point tolerance (default: the engine's own, 1e-10 stationary, 1e-8 finite)")
     s.add_argument("--max-evaluations", type=int, metavar="N", help="stop after N best-response evaluations (the result is then not converged; exit 1)")
     s.add_argument("--deadline", type=float, metavar="S", help="stop after S seconds of wall time (likewise)")
@@ -152,6 +154,8 @@ def main(argv=None) -> int:
                    "is available but cannot certify a first window and does not pay before the panels are reused)")
     t.add_argument("--max-window", type=int, metavar="K", help="the march stops at K windows (default 8)")
     t.add_argument("--nodes", type=int, help="numerics.nodes per side of each piece (default 12)")
+    t.add_argument("--param", action="append", default=[], help="override a parameter of new.yaml, k=v (repeatable)")
+    t.add_argument("--tol", type=float, default=None, help="fixed-point tolerance")
     t.add_argument("--past-window", type=float, metavar="L",
                    help="solve the old stationary regime with lag window L, which the continuation shares "
                         "(use when PAST WINDOW TOO SHORT or CONTINUATION WINDOW TOO SHORT)")
@@ -178,18 +182,27 @@ def main(argv=None) -> int:
         p_.add_argument("--policy", choices=("publication", "exploratory"), default="publication",
                         help="which checks --require-ok demands: publication (all of them, the default) "
                              "or exploratory (convergence only). A weaker standard has to be named")
-    w = sub.add_parser("sweep", help="solve along one parameter with warm starts; write a JSON list")
+    w = sub.add_parser("sweep", help="solve along one parameter with warm starts; optionally write JSON or a plot")
     w.add_argument("model"); w.add_argument("param"); w.add_argument("values", help="comma-separated values")
-    w.add_argument("-o", "--out", required=True, help="output .json")
+    w.add_argument("-o", "--out", default=None, help="output .json (optional; prints table either way)")
+    w.add_argument("--plot", help="write a sweep plot (.pdf/.png)")
+    w.add_argument("--nodes", type=int, help="override numerics.nodes at every point")
+    w.add_argument("--tol", type=float, default=None, help="fixed-point tolerance")
+    w.add_argument("--param", dest="overrides", action="append", default=[], help="override another parameter, k=v (repeatable)")
     w.add_argument("--max-evaluations", type=int, metavar="N", help="per point, as for solve")
     w.add_argument("--deadline", type=float, metavar="S", help="per point, as for solve")
     w.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
     try:
         return _run(p, args)
-    except (ValueError, TypeError, NotImplementedError, RuntimeError, ImportError, np.linalg.LinAlgError,
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    except (ValueError, TypeError, KeyError, NotImplementedError, RuntimeError, ImportError, np.linalg.LinAlgError,
             OSError, yaml.YAMLError) as exc:              # a model, solver or file error: the message, exit 2
         print(f"error: {exc}", file=sys.stderr)
+        for note in getattr(exc, "__notes__", ()):
+            print(f"  {note}", file=sys.stderr)
         return 2
 
 
@@ -251,13 +264,29 @@ def _run(p, args) -> int:
             if stationary_window <= 0:
                 p.error("the stationary window must be positive")
             old = Model.from_dict(loaded[0], base_dir=os.path.dirname(os.path.abspath(args.old)))._patch_horizon(window=stationary_window)
+        new_mod = args.new
+        if args.param:
+            d_new = loaded[1]
+            from . import equations as _eq
+            if _eq.is_equation_form(d_new):
+                d_new = _eq.to_grammar(d_new)
+            for kv in args.param:
+                if "=" not in kv:
+                    p.error(f"--param expects name=value, got {kv!r}")
+                k, v_ = kv.split("=", 1)
+                try:
+                    d_new.setdefault("params", {})[k] = float(v_)
+                except ValueError:
+                    p.error(f"--param {k}: {v_!r} is not a number")
+            new_mod = Model.from_dict(d_new, base_dir=os.path.dirname(os.path.abspath(args.new)))
+        t_num = Numerics(nodes=args.nodes, tol=args.tol)
         if args.T is None:
-            res = transition(old, args.new, settle=args.settle, step=args.step, max_window=args.max_window,
-                             numerics=Numerics(nodes=args.nodes), verbose=args.verbose, **bounds)
+            res = transition(old, new_mod, settle=args.settle, step=args.step, max_window=args.max_window,
+                             numerics=t_num, verbose=args.verbose, **bounds)
             print(f"settle march: T = {res.extra['T']:g} ({res.march_stop}); " +
                   ", ".join(f"T = {r.T:g}: {max(r.gap.values()):.1e} in {r.evaluations} evaluations" for r in res.march))
         else:
-            res = transition(old, args.new, T=args.T, numerics=Numerics(nodes=args.nodes), verbose=args.verbose, **bounds)
+            res = transition(old, new_mod, T=args.T, numerics=t_num, verbose=args.verbose, **bounds)
         print(res.summary(diagnostics=False))
         print(res.diagnostics.summary(detailed=args.diagnostics))
         if args.out:
@@ -273,16 +302,32 @@ def _run(p, args) -> int:
         d = equations.to_grammar(d)                              # the overrides below edit the grammar's keys
     base_dir = os.path.dirname(os.path.abspath(args.model))     # a relative horizon.past.model is taken from the file's directory
     if args.cmd == "sweep":
-        rows = sweep(args.model, args.param, [float(x) for x in args.values.split(",")], verbose=args.verbose, **bounds)
-        with open(args.out, "w") as fh:
-            json.dump([r.to_dict() for r in rows], fh)
+        sw_model = args.model
+        if args.overrides:
+            for kv in args.overrides:
+                if "=" not in kv:
+                    p.error(f"--param expects name=value, got {kv!r}")
+                k, v_ = kv.split("=", 1)
+                try:
+                    d.setdefault("params", {})[k] = float(v_)
+                except ValueError:
+                    p.error(f"--param {k}: {v_!r} is not a number")
+            sw_model = Model.from_dict(d, base_dir=base_dir)
+        sw_num = Numerics(nodes=args.nodes, tol=args.tol)
+        rows = sweep(sw_model, args.param, [float(x) for x in args.values.split(",")],
+                     numerics=sw_num, verbose=args.verbose, **bounds)
+        if args.out:
+            rows.save(args.out)
         print(f"{'value':>12}  {'status':<13} {'residual':>10} {'evals':>6} {'seconds':>8} {'change':>10}  jump")
         for r in rows:
             change = "—" if r.change is None else f"{r.change:.2e}"
             status = "ok" if r.converged else "NOT converged"
             print(f"{r.value:12g}  {status:<13} {r.result.residual:10.2e} {r.evaluations:6d} "
                   f"{r.seconds:8.2f} {change:>10}  {'yes' if r.jump else ''}")
-        print("wrote", args.out, f"({len(rows)} points, {sum(r.seconds for r in rows):.1f}s)")
+        if args.out:
+            print("wrote", args.out, f"({len(rows)} points, {sum(r.seconds for r in rows):.1f}s)")
+        if args.plot:
+            plot_path = _plot_output_path(args.plot); rows.plot(plot_path); print("wrote", plot_path)
         return 0 if all(r.converged for r in rows) else 1
     if args.cmd == "describe":
         print(Model.from_dict(d, base_dir=base_dir).describe())
@@ -318,9 +363,21 @@ def _run(p, args) -> int:
         if not value > 0:
             p.error(f"--{flag} must be positive")
         d.setdefault("horizon", {})[key] = value
+    continue_from = None
+    if getattr(args, "continue_from", None):
+        continue_from = {}
+        for kv in args.continue_from:
+            if "=" not in kv:
+                p.error(f"--continue-from expects name=value, got {kv!r}")
+            k, v_ = kv.split("=", 1)
+            try:
+                continue_from[k] = float(v_)
+            except ValueError:
+                p.error(f"--continue-from {k}: {v_!r} is not a number")
     m = Model.from_dict(d, base_dir=base_dir)
     numerics = Numerics(nodes=args.nodes, engine=args.engine, tol=args.tol)
-    res = _solve(m, numerics, verbose=args.verbose, refine=args.refine, stability=args.stability, **bounds)
+    res = _solve(m, numerics, verbose=args.verbose, refine=args.refine, stability=args.stability,
+                 continue_from=continue_from, **bounds)
     if getattr(args, "require_ok", False):                 # the measurements the policy needs (the costs' window)
         res._measure_for({"publication": Policy.PUBLICATION, "exploratory": Policy.EXPLORATORY}[getattr(args, "policy", "publication")])
     print(res.summary(diagnostics=False))

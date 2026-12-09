@@ -472,37 +472,73 @@ class Model:
         raise KeyError(control)
 
     # ---------------------------------------------------------- expansion
+    def _expanded_defs(self) -> Tuple[set, Dict[str, List[Tuple[str, float, float]]]]:
+        """Cache each definition's full expansion into primary (name, lag, coef) tuples on the model."""
+        pkey = tuple(self.params.items())
+        hit = self.__dict__.get("_exp_defs_cache")
+        if hit is not None and hit[0] == pkey and hit[1] == len(self.definitions):
+            return hit[2], hit[3]
+        defs = {d.name: d.expr for d in self.definitions}
+        prim = set(self.state_names); prim.update(self.control_names)
+        parsed: Dict[str, list] = {}
+        memo: Dict[str, List[Tuple[str, float, float]]] = {}
+
+        def resolve(dname: str, visiting: set) -> List[Tuple[str, float, float]]:
+            if dname in memo:
+                return memo[dname]
+            if dname in visiting or len(visiting) > 50:
+                raise ValueError(f"definition cycle involving {dname!r}")
+            visiting.add(dname)
+            terms = parsed.get(dname)
+            if terms is None:
+                terms = parsed[dname] = [(parse_atom(sub, self.params), c2) for sub, c2 in defs[dname].items()]
+            acc: Dict[Tuple[str, float], float] = {}
+            for (n2, l2), c2 in terms:
+                if n2 == CONST:
+                    if l2 != 0:
+                        raise ValueError(f"a constant has no lag: write {CONST}, not {CONST}@{l2:g}")
+                elif n2 in defs:
+                    for pn, pl, pc in resolve(n2, visiting):
+                        key = (pn, float(l2 + pl))
+                        acc[key] = acc.get(key, 0.0) + c2 * pc
+                elif n2 in prim:
+                    key = (n2, float(l2))
+                    acc[key] = acc.get(key, 0.0) + c2
+                else:
+                    from .names import unknown
+                    raise ValueError(unknown("quantity", n2, self.state_names + self.control_names + list(defs),
+                                             "states, controls and definitions"))
+            visiting.remove(dname)
+            res = [(k[0], k[1], v) for k, v in acc.items() if v != 0.0]
+            memo[dname] = res
+            return res
+
+        for dname in defs:
+            resolve(dname, set())
+        self.__dict__["_exp_defs_cache"] = (pkey, len(self.definitions), prim, memo)
+        return prim, memo
+
     def expand(self, expr: Dict[str, float]) -> Expr:
         """Expand an expression over atom strings into primary atoms (states, controls): the linear part;
         a constant (the key `const`, allowed in a state's drift, see constant()) is left out."""
-        defs = {d.name: d.expr for d in self.definitions}
-        prim = set(self.state_names); prim.update(self.control_names)       # once per call, not per atom
-        parsed: Dict[str, list] = {}
+        prim, expanded_defs = self._expanded_defs()
         out: Expr = {}
-
-        def add(name: str, lag: float, coef: float, depth: int):
-            if depth > 50:
-                raise ValueError(f"definition cycle involving {name!r}")
-            if name == CONST:
-                if lag != 0:
-                    raise ValueError(f"a constant has no lag: write {CONST}, not {CONST}@{lag:g}")
-            elif name in defs:
-                terms = parsed.get(name)
-                if terms is None:
-                    terms = parsed[name] = [(parse_atom(sub, self.params), c2) for sub, c2 in defs[name].items()]
-                for (n2, l2), c2 in terms:
-                    add(n2, lag + l2, coef * c2, depth + 1)
-            elif name in prim:
-                key = (name, float(lag))
+        for atom, coef in expr.items():
+            n, l = parse_atom(atom, self.params)
+            if n == CONST:
+                if l != 0:
+                    raise ValueError(f"a constant has no lag: write {CONST}, not {CONST}@{l:g}")
+            elif n in expanded_defs:
+                for pn, pl, pc in expanded_defs[n]:
+                    key = (pn, float(l + pl))
+                    out[key] = out.get(key, 0.0) + coef * pc
+            elif n in prim:
+                key = (n, float(l))
                 out[key] = out.get(key, 0.0) + coef
             else:
                 from .names import unknown
-                raise ValueError(unknown("quantity", name, self.state_names + self.control_names + list(defs),
+                raise ValueError(unknown("quantity", n, self.state_names + self.control_names + list(expanded_defs),
                                          "states, controls and definitions"))
-
-        for atom, coef in expr.items():
-            n, l = parse_atom(atom, self.params)
-            add(n, l, coef, 0)
         return {k: v for k, v in out.items() if v != 0.0}
 
     def constant(self, expr: Dict[str, float]) -> float:
@@ -1703,9 +1739,10 @@ def _read_yaml(path: str):
         return yaml_load(fh, path)
 
 
-def load(path: str) -> Model:
+def load(path: Union[str, os.PathLike]) -> Model:
     """The model of a YAML file, written as equations or in the grammar; a relative path in horizon.past.model
     is taken from the file's directory, and a file without a name is named after itself."""
+    path = os.fspath(path)
     d = _read_yaml(path)
     if isinstance(d, dict) and "name" not in d:
         d = {"name": os.path.splitext(os.path.basename(path))[0], **d}
@@ -1715,7 +1752,7 @@ def load(path: str) -> Model:
 def as_model(model) -> Model:
     """A Model from anything that names one: a Model, a dict (the grammar or the equations form) or a path to a
     YAML file.  Every entry point (solve, sweep, compare, transition, a past) reads its model through this."""
-    if isinstance(model, str):
+    if isinstance(model, (str, os.PathLike)):
         return load(model)
     if isinstance(model, dict):
         return Model.from_dict(model)

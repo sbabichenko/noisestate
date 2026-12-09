@@ -12,6 +12,7 @@ past's breakpoints and delays lie on the new model's panel unit.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -75,7 +76,7 @@ class Past:
                             "before zero is a stationary regime")
         if isinstance(obj, (list, tuple)):
             return cls.from_shocks(obj)
-        if isinstance(obj, (Model, dict, str)):
+        if isinstance(obj, (Model, dict, str, os.PathLike)):
             return cls.from_model(obj, initial)
         raise TypeError(f"past must be a Past, a StationaryResult, a Model, a dict, a path or a list of initial shocks, "
                         f"not {type(obj).__name__}")

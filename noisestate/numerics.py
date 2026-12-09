@@ -107,11 +107,12 @@ class Numerics:
         return [f.name for f in fields(cls)]
 
     def merged(self, other: "Numerics") -> "Numerics":
-        """This object with `other`'s given fields laid over it (None keeps this one's; settings when other's
-        differ from the defaults)."""
+        """This object with `other`'s given fields laid over it (None keeps this one's; settings fields that
+        differ from defaults are layered on top of this one's settings)."""
         changes = {f.name: getattr(other, f.name) for f in fields(self) if f.name != "settings" and getattr(other, f.name) is not None}
         if other.settings != PRISTINE:
-            changes["settings"] = other.settings
+            changes["settings"] = (other.settings if self.settings == PRISTINE
+                                   else replace(self.settings, **other.settings.changed()))
         return replace(self, **changes)
 
     def resolved(self, kind: str) -> "Numerics":
