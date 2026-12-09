@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with: {python-version: "3.12"}
       - run: pip install -e ".[dev]"
       #  tests/conftest.py caps the BLAS at 4 threads, a number measured on a 16-core machine.  A
@@ -43,8 +43,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with: {python-version: "3.10"}
       - run: pip install -e ".[dev]" numpy==1.24.4 scipy==1.13.0 pyyaml==6.0
       - run: for v in OMP OPENBLAS MKL NUMEXPR; do echo "${v}_NUM_THREADS=1" >> $GITHUB_ENV; done
@@ -55,8 +55,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with: {python-version: "3.12"}
       - run: pip install -e ".[dev]"
       - run: for v in OMP OPENBLAS MKL NUMEXPR; do echo "${v}_NUM_THREADS=1" >> $GITHUB_ENV; done

@@ -244,6 +244,8 @@ def sweep(model: Union[str, dict, Model], param: str, values: Iterable[float], n
                     "solved and are on this exception's .partial (a Sweep)")
             if hasattr(exc, "add_note"):
                 exc.add_note(note)
+            else:
+                exc.__notes__ = [*getattr(exc, "__notes__", ()), note]
             raise
     return _rows(built, param, verbose)
 
